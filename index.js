@@ -337,6 +337,13 @@ const ANSI = {
 
 class Logger {
   static quiet = false;
+  static ring = [];
+  static push(level, msg) {
+    try {
+      Logger.ring.push({ t: Date.now(), level, msg: String(msg).slice(0, 500) });
+      if (Logger.ring.length > 400) Logger.ring.splice(0, Logger.ring.length - 400);
+    } catch (_) {}
+  }
 
   static banner() {
     if (this.quiet) return;
@@ -349,18 +356,22 @@ class Logger {
   static renewNotice() {}
 
   static info(msg) {
+    Logger.push('info', msg);
     if (!this.quiet) console.log(`${ANSI.cyan}[i] ${msg}${ANSI.reset}`);
   }
 
   static success(msg) {
+    Logger.push('ok', msg);
     if (!this.quiet) console.log(`${ANSI.green}[OK] ${msg}${ANSI.reset}`);
   }
 
   static warn(msg) {
+    Logger.push('warn', msg);
     if (!this.quiet) console.log(`${ANSI.yellow}[!] ${msg}${ANSI.reset}`);
   }
 
   static error(msg) {
+    Logger.push('error', msg);
     console.error(`${ANSI.red}[X] ${msg}${ANSI.reset}`);
   }
 
@@ -3499,25 +3510,37 @@ function createHttpPanel(config, stateManager, engineStatusGetter, resolvedHostG
       fs.writeFileSync(bkAuthFile, JSON.stringify(a, null, 2), { encoding: 'utf8', mode: 0o600 });
     } catch (err) { Logger.warn('Could not save auth.json: ' + err.message); }
   };
+  BkPanel.init(stateManager.paths.dataDir);
+  const bkSyncOwnerAuth = () => {
+    const a = bkLoadAuth();
+    const o = BkPanel.owner();
+    if (o && o.hash) { a.hash = o.hash; a.salt = o.salt; }
+    else { delete a.hash; delete a.salt; }
+    bkSaveAuth(a);
+    return a;
+  };
   (function bkInitAuth() {
     const a = bkLoadAuth();
-    if (process.env.RESET_PANEL_PASSWORD === 'true') {
-      delete a.hash; delete a.salt; a.secret = '';
-      Logger.warn('Panel password was reset. Open the panel to create a new one, then delete RESET_PANEL_PASSWORD.');
-    }
     if (!a.secret) a.secret = crypto.randomBytes(32).toString('hex');
     const envTok = String(process.env.SUB_TOKEN || '').trim();
     if (envTok) a.subToken = envTok;
     if (!a.subToken) a.subToken = crypto.randomBytes(18).toString('base64url');
+    bkSaveAuth(a);
+    const o = BkPanel.migrateOwner(a);
+    if (process.env.RESET_PANEL_PASSWORD === 'true') {
+      o.hash = ''; o.salt = '';
+      const a2 = bkLoadAuth(); a2.secret = crypto.randomBytes(32).toString('hex'); bkSaveAuth(a2);
+      BkPanel.save();
+      Logger.warn('Owner panel password was reset. Open the panel to create a new one, then delete RESET_PANEL_PASSWORD.');
+    }
     const envPw = String(process.env.PANEL_PASSWORD || '');
     if (envPw && process.env.RESET_PANEL_PASSWORD !== 'true') {
-      const same = a.hash && a.salt && crypto.scryptSync(envPw, String(a.salt), 64).toString('hex') === a.hash;
-      if (!same) {
+      if (!BkPanel.verify(o, envPw)) {
         if (envPw.length < 8) Logger.warn('PANEL_PASSWORD is shorter than 8 characters - ignored.');
-        else { a.salt = crypto.randomBytes(16).toString('hex'); a.hash = crypto.scryptSync(envPw, a.salt, 64).toString('hex'); Logger.info('Panel password set from PANEL_PASSWORD secret.'); }
+        else { BkPanel.setPassword(o, envPw); Logger.info('Owner panel password set from PANEL_PASSWORD secret.'); }
       }
     }
-    bkSaveAuth(a);
+    bkSyncOwnerAuth();
   })();
   const bkHash = (pw, salt) => crypto.scryptSync(String(pw), String(salt), 64).toString('hex');
   const bkSafeEq = (a, b) => { const x = Buffer.from(String(a)); const y = Buffer.from(String(b)); return x.length === y.length && crypto.timingSafeEqual(x, y); };
@@ -3532,24 +3555,42 @@ function createHttpPanel(config, stateManager, engineStatusGetter, resolvedHostG
   };
   const bkIsHttps = (req) => req.secure || String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() === 'https';
   const BK_SESSION_DAYS = 30;
-  const bkSetSession = (req, res, a) => {
+  const bkSetSession = (req, res, a, adminId) => {
     const exp = String(Date.now() + BK_SESSION_DAYS * 86400000);
-    const val = exp + '.' + bkSign(a.secret, exp);
+    const val = (adminId || 'owner') + '.' + exp + '.' + bkSign(a.secret, (adminId || 'owner') + '.' + exp);
     res.setHeader('Set-Cookie', 'bk_session=' + val + '; Path=/; HttpOnly; SameSite=Lax; Max-Age=' + (BK_SESSION_DAYS * 86400) + (bkIsHttps(req) ? '; Secure' : ''));
   };
-  const bkHasSession = (req) => {
+  const bkSessionAdmin = (req) => {
     const a = bkLoadAuth();
-    if (!a.hash || !a.secret) return false;
+    if (!a.secret) return null;
     const parts = String(bkCookies(req).bk_session || '').split('.');
-    if (parts.length !== 2 || !parts[0] || !parts[1] || Number(parts[0]) < Date.now()) return false;
-    return bkSafeEq(parts[1], bkSign(a.secret, parts[0]));
+    let adminId = null; let exp = ''; let sig = '';
+    if (parts.length === 3) { adminId = parts[0]; exp = parts[1]; sig = parts[2]; }
+    else if (parts.length === 2) { adminId = 'owner'; exp = parts[0]; sig = parts[1]; } // legacy cookie
+    else return null;
+    if (!exp || !sig || Number(exp) < Date.now()) return null;
+    const expect = parts.length === 3 ? bkSign(a.secret, adminId + '.' + exp) : bkSign(a.secret, exp);
+    if (!bkSafeEq(sig, expect)) return null;
+    const adm = BkPanel.byId(adminId);
+    if (!adm || adm.enabled === false || !adm.hash) return null;
+    return adm;
   };
+  const bkApiAdmin = (req) => {
+    const sess = bkSessionAdmin(req);
+    if (sess) return sess;
+    const tok = String(req.get('x-api-token') || '').trim() ||
+      String(req.get('authorization') || '').replace(/^Bearer\s+/i, '').trim();
+    return tok ? BkPanel.byApiToken(tok) : null;
+  };
+  const bkHasSession = (req) => !!bkSessionAdmin(req);
+  const bkActor = (req) => (req.bkAdmin ? req.bkAdmin.username : 'ناشناس');
+  const bkAudit = (req, action, detail) => { try { BkPanel.audit(bkActor(req), action, detail); } catch (_) {} };
   const bkFails = new Map();
   const bkIp = (req) => String(req.headers['x-forwarded-for'] || (req.socket && req.socket.remoteAddress) || '').split(',')[0].trim();
   const bkBlocked = (ip) => { const r = bkFails.get(ip); return !!r && r.count >= 8 && Date.now() - r.first < 15 * 60000; };
   const bkFail = (ip) => { const r = bkFails.get(ip); if (!r || Date.now() - r.first > 15 * 60000) bkFails.set(ip, { count: 1, first: Date.now() }); else r.count++; };
   const bkEsc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-  const bkPage = (mode, msg) => {
+  const bkPage = (mode, msg, usernameVal) => {
     const setup = mode === 'setup';
     const needKey = setup && !!process.env.SETUP_KEY;
     const svg = (d) => '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + d + '</svg>';
@@ -3622,10 +3663,12 @@ function createHttpPanel(config, stateManager, engineStatusGetter, resolvedHostG
       '<h1>' + (setup ? 'ساخت <span>رمز پنل</span>' : 'ورود به <span>پنل Plasma</span>') + '</h1>' +
       '<p class="sub">' + (setup
         ? 'اولین ورود: یک رمز برای پنل بسازید (حداقل ۸ کاراکتر).'
-        : 'رمز پنل را وارد کنید.') + '</p></div>' +
+        : 'نام کاربری و رمز را وارد کنید. مالک پنل: admin') + '</p></div>' +
       (msg ? '<div class="alert" role="alert">' + ico.info + '<div>' + bkEsc(faOnly(msg)) + '</div></div>' : '') +
       (needKey ? field('setup_key', 'کلید راه‌اندازی', 'autocomplete="off" required placeholder="SETUP_KEY"', ico.key, idx++) +
         '<div class="hint">مقدار SETUP_KEY که در Secrets / متغیرها گذاشته‌اید.</div>' : '') +
+      '<div class="f"><label for="bk-username">نام کاربری</label><div class="inp"><span class="ic">' + ico.key + '</span>' +
+      '<input id="bk-username" name="username" type="text" autocomplete="username" dir="ltr" spellcheck="false" placeholder="admin" value="' + bkEsc(usernameVal || '') + '"></div></div>' +
       field('password', setup ? 'رمز جدید' : 'رمز عبور',
         'minlength="' + (setup ? 8 : 1) + '" autocomplete="' + (setup ? 'new-password' : 'current-password') + '" required autofocus placeholder="' + (setup ? 'حداقل ۸ کاراکتر' : 'رمز پنل') + '"', ico.lock, idx++) +
       (setup ? field('confirm', 'تکرار رمز', 'minlength="8" autocomplete="new-password" required placeholder="تکرار رمز"', ico.lock, idx++) : '') +
@@ -3635,39 +3678,51 @@ function createHttpPanel(config, stateManager, engineStatusGetter, resolvedHostG
       '<div class="foot">PLASMA</div>' +
       '</main><script>' + js + '</script></body></html>';
   };
-  const bkSendPage = (res, mode, msg, code) => {
+  const bkSendPage = (res, mode, msg, code, usernameVal) => {
     res.status(code || 200);
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.setHeader('Cache-Control', 'no-store');
-    res.send(bkPage(mode, msg));
+    res.send(bkPage(mode, msg, usernameVal));
   };
   app.get('/' + panelPath + '/login', (req, res) => {
-    const a = bkLoadAuth();
-    if (a.hash && bkHasSession(req)) return res.redirect(302, '/' + panelPath);
-    bkSendPage(res, a.hash ? 'login' : 'setup', '');
+    const o = BkPanel.owner();
+    if (o && o.hash && bkHasSession(req)) return res.redirect(302, '/' + panelPath);
+    bkSendPage(res, o && o.hash ? 'login' : 'setup', '', 200, o ? o.username : 'admin');
   });
   app.post('/' + panelPath + '/login', express.urlencoded({ extended: false, limit: '10kb' }), (req, res) => {
-    const a = bkLoadAuth();
     const ip = bkIp(req);
     const b = req.body || {};
-    const mode = a.hash ? 'login' : 'setup';
-    if (bkBlocked(ip)) return bkSendPage(res, mode, 'تلاش زیاد. ۱۵ دقیقه دیگه امتحان کن. / Too many attempts, try again in 15 minutes.', 429);
-    if (!a.hash) {
-      if (process.env.SETUP_KEY && !bkSafeEq(String(b.setup_key || ''), process.env.SETUP_KEY)) { bkFail(ip); return bkSendPage(res, 'setup', 'Setup Key اشتباهه. / Wrong setup key.', 401); }
+    const o = BkPanel.owner();
+    const mode = o && o.hash ? 'login' : 'setup';
+    if (bkBlocked(ip)) return bkSendPage(res, mode, 'تلاش زیاد. ۱۵ دقیقه دیگه امتحان کن.', 429, b.username);
+    if (mode === 'setup') {
+      if (process.env.SETUP_KEY && !bkSafeEq(String(b.setup_key || ''), process.env.SETUP_KEY)) { bkFail(ip); return bkSendPage(res, 'setup', 'کلید راه‌اندازی اشتباهه.', 401, b.username); }
       const pw = String(b.password || '');
-      if (pw.length < 8) return bkSendPage(res, 'setup', 'رمز باید حداقل ۸ کاراکتر باشه. / Password must be at least 8 characters.', 400);
-      if (pw !== String(b.confirm || '')) return bkSendPage(res, 'setup', 'تکرار رمز یکی نیست. / Passwords do not match.', 400);
-      a.salt = crypto.randomBytes(16).toString('hex');
-      a.hash = bkHash(pw, a.salt);
-      a.secret = crypto.randomBytes(32).toString('hex');
-      bkSaveAuth(a);
-      Logger.success('Panel password created.');
-      bkSetSession(req, res, a);
+      if (pw.length < 8) return bkSendPage(res, 'setup', 'رمز باید حداقل ۸ کاراکتر باشه.', 400, b.username);
+      if (pw !== String(b.confirm || '')) return bkSendPage(res, 'setup', 'تکرار رمز یکی نیست.', 400, b.username);
+      const uname = BkPanel.cleanUsername(b.username) || 'admin';
+      const dup = BkPanel.byUsername(uname);
+      if (dup && dup.id !== o.id) return bkSendPage(res, 'setup', 'این نام کاربری قبلاً ساخته شده.', 400, b.username);
+      o.username = uname;
+      BkPanel.setPassword(o, pw);
+      const a = bkSyncOwnerAuth();
+      Logger.success('Owner panel password created.');
+      BkPanel.audit(o.username, 'راه‌اندازی پنل', 'رمز مالک ساخته شد');
+      BkPanel.touchLogin(o);
+      bkSetSession(req, res, a, o.id);
       return res.redirect(302, '/' + panelPath);
     }
-    if (!bkSafeEq(bkHash(String(b.password || ''), a.salt), a.hash)) { bkFail(ip); return bkSendPage(res, 'login', 'رمز اشتباهه. / Wrong password.', 401); }
+    const uname = BkPanel.cleanUsername(b.username) || 'admin';
+    const adm = BkPanel.byUsername(uname);
+    if (!adm || adm.enabled === false || !BkPanel.verify(adm, String(b.password || ''))) {
+      bkFail(ip);
+      BkPanel.audit(uname, 'ورود ناموفق', 'آی‌پی: ' + ip);
+      return bkSendPage(res, 'login', 'نام کاربری یا رمز اشتباهه.', 401, b.username);
+    }
     bkFails.delete(ip);
-    bkSetSession(req, res, a);
+    BkPanel.touchLogin(adm);
+    BkPanel.audit(adm.username, 'ورود به پنل', 'آی‌پی: ' + ip);
+    bkSetSession(req, res, bkLoadAuth(), adm.id);
     return res.redirect(302, '/' + panelPath);
   });
   app.get('/' + panelPath + '/logout', (req, res) => {
@@ -3677,7 +3732,8 @@ function createHttpPanel(config, stateManager, engineStatusGetter, resolvedHostG
 
   // Auth: logged-in session cookie, or ?token=<subscription token> for VPN client subscriptions
   const authMiddleware = (req, res, next) => {
-    if (bkHasSession(req)) return next();
+    const adm = bkSessionAdmin(req);
+    if (adm) { req.bkAdmin = adm; return next(); }
     const a = bkLoadAuth();
     const q = typeof req.query.token === 'string' ? req.query.token : '';
     if (q && a.hash && a.subToken && bkSafeEq(q, a.subToken)) return next();
@@ -3897,8 +3953,81 @@ function createHttpPanel(config, stateManager, engineStatusGetter, resolvedHostG
 
   app.get('/', (req, res) => { res.status(404).type('text/plain').send('404 Not Found'); });
   // ===== BK traffic meter API (panel session only; POSTs need the X-BK-Req header -> no cross-site forms) =====
-  const bkSessionOnly = (req, res, next) => (bkHasSession(req) ? next() : res.status(401).json({ ok: false, error: 'login required' }));
+  const bkSessionOnly = (req, res, next) => {
+    const adm = bkApiAdmin(req);
+    if (!adm) return res.status(401).json({ ok: false, error: 'login required' });
+    req.bkAdmin = adm;
+    return next();
+  };
+  const bkOwnerOnly = (req, res, next) => (req.bkAdmin && req.bkAdmin.role === 'owner'
+    ? next() : res.status(403).json({ ok: false, error: 'فقط مالک پنل به این بخش دسترسی دارد' }));
+  const bkPerm = (perm) => (req, res, next) => (BkPanel.can(req.bkAdmin, perm)
+    ? next() : res.status(403).json({ ok: false, error: 'این دسترسی برای حساب شما بسته است' }));
   const bkSameOrigin = (req, res, next) => (req.get('x-bk-req') === '1' ? next() : res.status(403).json({ ok: false, error: 'forbidden' }));
+  // ===== Multi-admin API =====
+  app.get(`/${panelPath}/api/me`, bkSessionOnly, (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ok: true, me: BkPanel.pub(req.bkAdmin), settings: BkPanel.settings() });
+  });
+  app.post(`/${panelPath}/api/me/password`, bkSessionOnly, bkSameOrigin, express.json({ limit: '4kb' }), (req, res) => {
+    const b = req.body || {};
+    if (!BkPanel.verify(req.bkAdmin, String(b.current || ''))) return res.status(401).json({ ok: false, error: 'رمز فعلی اشتباه است' });
+    if (String(b.password || '').length < 8) return res.status(400).json({ ok: false, error: 'رمز جدید باید حداقل ۸ کاراکتر باشد' });
+    BkPanel.setPassword(req.bkAdmin, String(b.password));
+    if (req.bkAdmin.role === 'owner') bkSyncOwnerAuth();
+    bkAudit(req, 'تغییر رمز خود', '');
+    res.json({ ok: true });
+  });
+  app.post(`/${panelPath}/api/me/profile`, bkSessionOnly, bkSameOrigin, express.json({ limit: '4kb' }), (req, res) => {
+    const b = req.body || {};
+    const r = BkPanel.updateAdmin(req.bkAdmin.id, { telegramId: b.telegramId });
+    if (r.error) return res.status(400).json({ ok: false, error: r.error });
+    bkAudit(req, 'ویرایش پروفایل خود', 'آیدی تلگرام: ' + (r.admin.telegramId || '—'));
+    res.json({ ok: true, me: BkPanel.pub(r.admin) });
+  });
+  app.post(`/${panelPath}/api/me/api-token`, bkSessionOnly, bkSameOrigin, (req, res) => {
+    const tok = BkPanel.setApiToken(req.bkAdmin);
+    bkAudit(req, 'ساخت توکن API', '');
+    res.json({ ok: true, token: tok });
+  });
+  app.post(`/${panelPath}/api/me/api-token/revoke`, bkSessionOnly, bkSameOrigin, (req, res) => {
+    BkPanel.revokeApiToken(req.bkAdmin);
+    bkAudit(req, 'حذف توکن API', '');
+    res.json({ ok: true });
+  });
+  app.get(`/${panelPath}/api/admins`, bkSessionOnly, bkOwnerOnly, (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ok: true, admins: BkPanel.admins().map(a => BkPanel.pub(a)) });
+  });
+  app.post(`/${panelPath}/api/admins`, bkSessionOnly, bkOwnerOnly, bkSameOrigin, express.json({ limit: '4kb' }), (req, res) => {
+    const r = BkPanel.createAdmin(req.body || {});
+    if (r.error) return res.status(400).json({ ok: false, error: r.error });
+    bkAudit(req, 'ساخت ادمین', r.admin.username);
+    res.json({ ok: true, admin: BkPanel.pub(r.admin) });
+  });
+  app.post(`/${panelPath}/api/admins/:id/update`, bkSessionOnly, bkOwnerOnly, bkSameOrigin, express.json({ limit: '4kb' }), (req, res) => {
+    const r = BkPanel.updateAdmin(req.params.id, req.body || {});
+    if (r.error) return res.status(400).json({ ok: false, error: r.error });
+    if (r.admin.role === 'owner') bkSyncOwnerAuth();
+    bkAudit(req, 'ویرایش ادمین', r.admin.username + ((req.body || {}).password ? ' (رمز عوض شد)' : ''));
+    res.json({ ok: true, admin: BkPanel.pub(r.admin) });
+  });
+  app.post(`/${panelPath}/api/admins/:id/delete`, bkSessionOnly, bkOwnerOnly, bkSameOrigin, (req, res) => {
+    const target = BkPanel.byId(req.params.id);
+    if (!BkPanel.removeAdmin(req.params.id)) return res.status(400).json({ ok: false, error: 'این ادمین قابل حذف نیست' });
+    bkAudit(req, 'حذف ادمین', target ? target.username : req.params.id);
+    res.json({ ok: true });
+  });
+  app.get(`/${panelPath}/api/audit`, bkSessionOnly, bkOwnerOnly, (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ok: true, rows: BkPanel.auditList(parseInt(req.query.limit, 10) || 200) });
+  });
+  app.get(`/${panelPath}/manage`, authMiddleware, (req, res) => {
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(BK_MANAGE_PAGE.split('__PANEL__').join(panelPath));
+  });
+
   // ===== BK_USERS: per-user subscription links + admin API =====
   // ===== Plasma multi-location: location labels, per-endpoint generators, node API =====
   const BK_LOC = { name: process.env.LOC_NAME || 'Germany', flag: process.env.LOC_FLAG || '\u{1F1E9}\u{1F1EA}' };
@@ -4038,7 +4167,8 @@ function createHttpPanel(config, stateManager, engineStatusGetter, resolvedHostG
   });
   app.post(`/${panelPath}/api/users`, bkSessionOnly, bkSameOrigin, express.json({ limit: '4kb' }), (req, res) => {
     const b = req.body || {};
-    const u = BkUsers.create({ name: b.name, quotaGB: parseFloat(b.quotaGB) || 0, days: parseFloat(b.days) || 0 });
+    const u = BkUsers.create({ name: b.name, quotaGB: parseFloat(b.quotaGB) || 0, days: parseFloat(b.days) || 0, createdBy: req.bkAdmin ? req.bkAdmin.id : 'owner', note: b.note, resetStrategy: b.resetStrategy });
+    bkAudit(req, 'ساخت اشتراک', u.name);
     if (bkHooks.reloadEngines) bkHooks.reloadEngines();
     res.json({ ok: true, user: BkUsers.publicView(u) });
   });
@@ -4053,6 +4183,7 @@ function createHttpPanel(config, stateManager, engineStatusGetter, resolvedHostG
     if (b.resetUsage) patch.resetUsage = true;
     const u = BkUsers.update(req.params.id, patch);
     if (!u) { res.status(404).json({ ok: false, error: 'user not found' }); return; }
+    bkAudit(req, 'ویرایش اشتراک', u.name);
     if (bkHooks.reloadEngines) bkHooks.reloadEngines();
     res.json({ ok: true, user: BkUsers.publicView(u) });
   });
@@ -4060,6 +4191,7 @@ function createHttpPanel(config, stateManager, engineStatusGetter, resolvedHostG
     const cur = BkUsers.list().find(x => x.id === req.params.id);
     if (!cur) { res.status(404).json({ ok: false, error: 'user not found' }); return; }
     const u = BkUsers.update(req.params.id, makePatch(cur));
+    bkAudit(req, 'عملیات اشتراک', u.name + ' — ' + req.path.split('/').pop());
     if (bkHooks.reloadEngines) bkHooks.reloadEngines();
     res.json({ ok: true, user: BkUsers.publicView(u) });
   };
@@ -4077,8 +4209,10 @@ function createHttpPanel(config, stateManager, engineStatusGetter, resolvedHostG
   app.post(`/${panelPath}/api/users/:id/toggle`, bkSessionOnly, bkSameOrigin, (req, res) => {
     bkUserAction(req, res, (cur) => ({ enabled: !(cur.enabled !== false) }));
   });
-app.post(`/${panelPath}/api/users/:id/delete`, bkSessionOnly, bkSameOrigin, (req, res) => {
+app.post(`/${panelPath}/api/users/:id/delete`, bkSessionOnly, bkPerm('deleteUsers'), bkSameOrigin, (req, res) => {
+    const victim = BkUsers.find(req.params.id);
     if (!BkUsers.remove(req.params.id)) { res.status(404).json({ ok: false, error: 'user not found' }); return; }
+    bkAudit(req, 'حذف اشتراک', victim ? victim.name : req.params.id);
     if (bkHooks.reloadEngines) bkHooks.reloadEngines();
     res.json({ ok: true });
   });
@@ -4478,6 +4612,8 @@ const BkUsers = (() => {
       expiresAt: u.expiresAt || 0, enabled: u.enabled !== false,
       allowed: isAllowed(u), createdAt: u.createdAt || 0,
       lastSeenAt: u.lastSeenAt || 0, lastActiveAt: u.lastActiveAt || 0,
+      createdBy: u.createdBy || 'owner', note: u.note || '',
+      resetStrategy: u.resetStrategy || 'none',
       sub: '/u/' + u.token
     };
   }
@@ -4492,6 +4628,13 @@ const BkUsers = (() => {
       for (const u of data.users) u._wasAllowed = isAllowed(u);
       const t = setInterval(() => {
         for (const u of data.users) {
+          if (u.resetStrategy === 'monthly' && u.lastResetAt) {
+            const d = new Date(u.lastResetAt); const n = new Date();
+            if (d.getUTCFullYear() !== n.getUTCFullYear() || d.getUTCMonth() !== n.getUTCMonth()) {
+              u.usedBytes = 0; u.lastResetAt = Date.now(); saveSoon();
+              Logger.info(`BkUsers: monthly usage reset for "${u.name}".`);
+            }
+          }
           const nowA = isAllowed(u);
           if (u._wasAllowed && !nowA) blockTransition(u, 'expired');
           u._wasAllowed = nowA;
@@ -4519,6 +4662,8 @@ const BkUsers = (() => {
           usedBytes: (u.usedBytes || 0) + (pend[u.id] || 0),
           expiresAt: u.expiresAt || 0, enabled: u.enabled !== false,
           createdAt: u.createdAt || 0, _wasAllowed: true,
+          createdBy: u.createdBy || 'owner', note: u.note || '',
+          resetStrategy: u.resetStrategy || 'none', lastResetAt: u.lastResetAt || 0,
           lastSeenAt: Math.max(u.lastSeenAt || 0, prev ? (prev.lastSeenAt || 0) : 0),
           lastActiveAt: Math.max(u.lastActiveAt || 0, prev ? (prev.lastActiveAt || 0) : 0)
         };
@@ -4595,6 +4740,8 @@ const BkUsers = (() => {
         quotaBytes: o.quotaGB > 0 ? Math.round(o.quotaGB * GIB) : 0,
         expiresAt: o.days > 0 ? Date.now() + Math.round(o.days * DAY) : 0,
         usedBytes: 0, enabled: true, createdAt: Date.now(), _wasAllowed: true,
+        createdBy: o.createdBy || 'owner', note: String(o.note || '').slice(0, 500),
+        resetStrategy: o.resetStrategy === 'monthly' ? 'monthly' : 'none', lastResetAt: Date.now(),
         lastSeenAt: 0, lastActiveAt: 0
       };
       data.users.push(u);
@@ -4611,7 +4758,9 @@ const BkUsers = (() => {
       if (patch.addDays) u.expiresAt = (u.expiresAt && u.expiresAt > Date.now() ? u.expiresAt : Date.now()) + Math.round(patch.addDays * DAY);
       if (patch.days !== undefined) u.expiresAt = patch.days > 0 ? Date.now() + Math.round(patch.days * DAY) : 0;
       if (patch.enabled !== undefined) u.enabled = !!patch.enabled;
-      if (patch.resetUsage) u.usedBytes = 0;
+      if (patch.note !== undefined) u.note = String(patch.note || '').slice(0, 500);
+      if (patch.resetStrategy !== undefined) { u.resetStrategy = patch.resetStrategy === 'monthly' ? 'monthly' : 'none'; u.lastResetAt = Date.now(); }
+      if (patch.resetUsage) { u.usedBytes = 0; u.lastResetAt = Date.now(); }
       u._wasAllowed = isAllowed(u);
       save();
       return u;
@@ -4804,6 +4953,178 @@ const BkNodes = (() => {
     },
     list: () => data.nodes.slice(),
     fresh: () => data.nodes.filter(n => Date.now() - (n.lastSeen || 0) < 180000)
+  };
+})();
+
+
+// ===== BkPanel: multi-admin accounts, audit log, templates, settings, extra hosts =====
+// Stored in panel-data.json inside bk-data. Backward compatible: the legacy
+// single panel password (auth.json hash/salt) migrates to the owner admin
+// account "admin" automatically; subscription tokens/links never change.
+// All admins can see and manage ALL subscriptions (owner additionally
+// manages admin accounts, settings, backup and the audit log).
+const BkPanel = (() => {
+  let file = null;
+  let data = { admins: [], audit: [], templates: [], hosts: [], settings: {} };
+  const DEFAULT_SETTINGS = {
+    panelTitle: 'Plasma', profileTitle: '', updateIntervalHours: 24,
+    supportUrl: '', remarkTemplate: '', accent: 'violet',
+    protocols: {}, usageInfoFirst: true
+  };
+  function save() {
+    if (!file) return;
+    try {
+      const tmp = file + '.tmp';
+      fs.writeFileSync(tmp, JSON.stringify(data, null, 2), { encoding: 'utf8', mode: 0o600 });
+      fs.renameSync(tmp, file);
+    } catch (err) { Logger.warn('BkPanel: could not save panel-data.json: ' + err.message); }
+  }
+  const hashPw = (pw, salt) => crypto.scryptSync(String(pw), String(salt), 64).toString('hex');
+  const safeEq = (a, b) => { const x = Buffer.from(String(a)); const y = Buffer.from(String(b)); return x.length === y.length && crypto.timingSafeEqual(x, y); };
+  const cleanUsername = (u) => String(u || '').trim().toLowerCase().replace(/[^a-z0-9_.-]/g, '').slice(0, 32);
+  function pub(a) {
+    if (!a) return null;
+    return { id: a.id, username: a.username, role: a.role, telegramId: a.telegramId || '',
+      enabled: a.enabled !== false, createdAt: a.createdAt || 0, lastLoginAt: a.lastLoginAt || 0,
+      hasApiToken: !!a.apiTokenHash, permissions: a.permissions || {} };
+  }
+  const byId = (id) => data.admins.find(a => a.id === id) || null;
+  const byUsername = (u) => data.admins.find(a => a.username === cleanUsername(u)) || null;
+  const owner = () => data.admins.find(a => a.role === 'owner') || null;
+  function setPassword(a, pw) {
+    a.salt = crypto.randomBytes(16).toString('hex');
+    a.hash = hashPw(pw, a.salt);
+    save();
+  }
+  return {
+    init(dataDir) {
+      if (file) return;
+      file = path.join(dataDir, 'panel-data.json');
+      try {
+        const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+        if (parsed && typeof parsed === 'object') data = Object.assign(data, parsed);
+      } catch (_) {}
+      data.admins = Array.isArray(data.admins) ? data.admins : [];
+      data.audit = Array.isArray(data.audit) ? data.audit : [];
+      data.templates = Array.isArray(data.templates) ? data.templates : [];
+      data.hosts = Array.isArray(data.hosts) ? data.hosts : [];
+      data.settings = Object.assign({}, DEFAULT_SETTINGS, data.settings || {});
+      if (!data.templates.length) {
+        data.templates = [
+          { id: 't10', name: '۱۰ گیگ — ۳۰ روز', quotaGB: 10, days: 30 },
+          { id: 't30', name: '۳۰ گیگ — ۳۰ روز', quotaGB: 30, days: 30 },
+          { id: 't50', name: '۵۰ گیگ — ۹۰ روز', quotaGB: 50, days: 90 }
+        ];
+      }
+      save();
+    },
+    save, pub, byId, byUsername, owner, cleanUsername,
+    admins: () => data.admins.slice(),
+    settings: () => data.settings,
+    templates: () => data.templates.slice(),
+    hosts: () => data.hosts.slice(),
+    // Legacy single-password -> owner account migration (idempotent).
+    migrateOwner(auth) {
+      let o = owner();
+      if (!o) {
+        o = { id: 'owner', username: 'admin', role: 'owner', telegramId: '', enabled: true,
+          createdAt: Date.now(), lastLoginAt: 0, salt: '', hash: '', apiTokenHash: '', permissions: {} };
+        if (auth && auth.hash && auth.salt) { o.hash = auth.hash; o.salt = auth.salt; }
+        data.admins.unshift(o);
+        save();
+        Logger.info('BkPanel: owner admin account ready (username: admin).');
+      }
+      return o;
+    },
+    verify(a, pw) {
+      return !!(a && a.hash && a.salt && safeEq(hashPw(pw, a.salt), a.hash));
+    },
+    setPassword,
+    createAdmin(opts) {
+      const username = cleanUsername(opts.username);
+      if (!username) return { error: 'نام کاربری معتبر نیست' };
+      if (byUsername(username)) return { error: 'این نام کاربری قبلاً ساخته شده' };
+      if (String(opts.password || '').length < 8) return { error: 'رمز باید حداقل ۸ کاراکتر باشد' };
+      const a = { id: 'a' + crypto.randomBytes(4).toString('hex'), username, role: 'admin',
+        telegramId: String(opts.telegramId || '').replace(/[^0-9]/g, '').slice(0, 20),
+        enabled: true, createdAt: Date.now(), lastLoginAt: 0, salt: '', hash: '', apiTokenHash: '',
+        permissions: opts.permissions && typeof opts.permissions === 'object' ? opts.permissions : {} };
+      data.admins.push(a);
+      setPassword(a, opts.password);
+      return { admin: a };
+    },
+    updateAdmin(id, patch) {
+      const a = byId(id);
+      if (!a) return { error: 'ادمین پیدا نشد' };
+      if (patch.username !== undefined && a.role !== 'owner') {
+        const u = cleanUsername(patch.username);
+        if (!u) return { error: 'نام کاربری معتبر نیست' };
+        const dup = byUsername(u);
+        if (dup && dup.id !== id) return { error: 'این نام کاربری قبلاً ساخته شده' };
+        a.username = u;
+      }
+      if (patch.telegramId !== undefined) a.telegramId = String(patch.telegramId || '').replace(/[^0-9]/g, '').slice(0, 20);
+      if (patch.enabled !== undefined && a.role !== 'owner') a.enabled = !!patch.enabled;
+      if (patch.permissions && typeof patch.permissions === 'object') a.permissions = patch.permissions;
+      if (patch.password) {
+        if (String(patch.password).length < 8) return { error: 'رمز باید حداقل ۸ کاراکتر باشد' };
+        setPassword(a, patch.password);
+      }
+      save();
+      return { admin: a };
+    },
+    removeAdmin(id) {
+      const a = byId(id);
+      if (!a || a.role === 'owner') return false;
+      data.admins = data.admins.filter(x => x.id !== id);
+      save();
+      return true;
+    },
+    touchLogin(a) { if (a) { a.lastLoginAt = Date.now(); save(); } },
+    byTelegramId(tid) {
+      const t = String(tid || '');
+      if (!t) return null;
+      return data.admins.find(a => a.enabled !== false && a.telegramId && a.telegramId === t) || null;
+    },
+    setApiToken(a) {
+      const tok = 'bk_' + crypto.randomBytes(24).toString('base64url');
+      a.apiTokenHash = crypto.createHash('sha256').update(tok).digest('hex');
+      save();
+      return tok;
+    },
+    revokeApiToken(a) { a.apiTokenHash = ''; save(); },
+    byApiToken(tok) {
+      if (!tok) return null;
+      const h = crypto.createHash('sha256').update(String(tok)).digest('hex');
+      return data.admins.find(a => a.enabled !== false && a.apiTokenHash && safeEq(a.apiTokenHash, h)) || null;
+    },
+    can(a, perm) {
+      if (!a) return false;
+      if (a.role === 'owner') return true;
+      const p = a.permissions || {};
+      return p[perm] !== false; // permissions are on unless owner turns one off
+    },
+    audit(actor, action, detail) {
+      data.audit.push({ t: Date.now(), actor: String(actor || 'سیستم').slice(0, 60),
+        action: String(action || '').slice(0, 80), detail: String(detail || '').slice(0, 300) });
+      if (data.audit.length > 1000) data.audit.splice(0, data.audit.length - 1000);
+      save();
+    },
+    auditList(limit) { return data.audit.slice(-(limit || 200)).reverse(); },
+    saveTemplates(list) { data.templates = list; save(); },
+    saveHosts(list) { data.hosts = list; save(); },
+    saveSettings(patch) { data.settings = Object.assign({}, data.settings, patch || {}); save(); return data.settings; },
+    exportData() { return JSON.parse(JSON.stringify(data)); },
+    importData(d) {
+      if (!d || typeof d !== 'object') return false;
+      if (Array.isArray(d.admins) && d.admins.some(a => a && a.role === 'owner')) data.admins = d.admins;
+      if (Array.isArray(d.templates)) data.templates = d.templates;
+      if (Array.isArray(d.hosts)) data.hosts = d.hosts;
+      if (d.settings && typeof d.settings === 'object') data.settings = Object.assign({}, DEFAULT_SETTINGS, d.settings);
+      if (Array.isArray(d.audit)) data.audit = d.audit.slice(-1000);
+      save();
+      return true;
+    }
   };
 })();
 
@@ -5123,7 +5444,7 @@ label{font-size:12px;color:#93a0b8;display:block;margin-bottom:5px}
 #createResult{display:none;border:1px solid rgba(52,211,153,.4);background:rgba(52,211,153,.07);border-radius:14px;padding:12px 14px;margin-top:12px}
 @media (max-width:760px){ table,thead,tbody,tr,td{display:block;width:100%} thead{display:none} tr{border:1px solid rgba(150,140,255,.16);border-radius:14px;margin-bottom:12px;padding:8px} td{border-bottom:0;padding:6px 8px} }
 </style></head><body>
-<div class="top"><div class="brand"><div class="logoic">⚡</div><h2>مدیریت اشتراک‌ها</h2></div><a id="backLink" href="#">→ بازگشت به پنل</a></div>
+<div class="top"><div class="brand"><div class="logoic">⚡</div><h2>مدیریت اشتراک‌ها</h2></div><div style="display:flex;gap:16px"><a id="manageLink" href="#">⚙️ ادمین‌ها و تنظیمات</a><a id="backLink" href="#">→ بازگشت به پنل</a></div></div>
 <div class="stats">
 <div class="stat"><div class="ic i1">👥</div><div><div class="n" id="sumTotal">—</div><div class="t">کل اشتراک‌ها</div></div></div>
 <div class="stat"><div class="ic i2">✅</div><div><div class="n" id="sumActive">—</div><div class="t">فعال</div></div></div>
@@ -5188,6 +5509,7 @@ var PREFIX = location.pathname.replace(/\\/users\\/?$/, '');
 var API = PREFIX + '/api/users';
 var OVERVIEW = PREFIX + '/api/overview';
 document.getElementById('backLink').href = PREFIX || '/';
+document.getElementById('manageLink').href = PREFIX + '/manage';
 var ALL = [];
 function H(){ return {'Content-Type':'application/json','x-bk-req':'1'}; }
 function fmtBytes(b){ if(!b) return '0 B'; var u=['B','KB','MB','GB','TB']; var i=Math.min(u.length-1, Math.floor(Math.log(b)/Math.log(1024))); return (b/Math.pow(1024,i)).toFixed(i?2:0)+' '+u[i]; }
@@ -5725,6 +6047,189 @@ async function resolvePublicHost(config, savedHost) {
 // ================= Plasma Telegram bot: admin management from Telegram =================
 // Enabled when TELEGRAM_BOT_TOKEN and TELEGRAM_ADMIN_ID are set (env or plasma.env).
 // Only the admin's Telegram account can use it. Long-polling, no extra dependencies.
+const BK_MANAGE_PAGE = `<!DOCTYPE html>
+<html lang="fa" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin><link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/rastikerdar/vazirmatn@v33.003/Vazirmatn-font-face.css">
+<title>ادمین‌ها و تنظیمات | Plasma</title>
+<style>
+@font-face{font-family:'Morabba';src:url('/f/morabba.woff2') format('woff2');font-weight:700;font-style:normal;font-display:swap}
+@font-face{font-family:'IRANSansX';src:url('/f/iransansx.ttf') format('truetype');font-weight:100 1000;font-style:normal;font-display:swap}
+h2,h3,.stat .n{font-family:'Morabba','IRANSansX',sans-serif}
+*{box-sizing:border-box}html{background:#060913}body{font-family:'IRANSansX',Vazirmatn,Tahoma,sans-serif;background:radial-gradient(1000px 560px at 8% -10%,rgba(94,160,255,.15),transparent 60%),radial-gradient(900px 620px at 108% -4%,rgba(124,92,255,.25),transparent 55%),radial-gradient(760px 520px at 50% 118%,rgba(45,212,191,.09),transparent 60%),linear-gradient(165deg,#060913,#0b1122);color:#eef0ff;margin:0;padding:24px;min-height:100vh}
+.wrap{max-width:1080px;margin:0 auto}
+h2{font-size:1.4rem;margin:0;font-weight:850}h3{margin-top:0;font-size:1.02rem}
+.top{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:16px}
+.top .brand{display:flex;align-items:center;gap:11px}
+.logoic{width:42px;height:42px;border-radius:13px;background:linear-gradient(120deg,#4f8cff,#7c5cff 55%,#c86dd7);display:grid;place-items:center;font-size:20px;box-shadow:0 10px 24px -8px rgba(124,108,240,.7)}
+.top a{color:#8db1ff;font-size:13px;text-decoration:none;font-weight:700}
+.card{background:rgba(255,255,255,.045);border:1px solid rgba(150,140,255,.18);border-radius:22px;padding:20px;margin-bottom:16px;box-shadow:0 24px 54px -24px rgba(2,4,16,.7);backdrop-filter:blur(10px)}
+input,select,textarea{background:#0a0f22;border:1px solid #2c3a63;color:#fff;border-radius:12px;padding:10px;width:100%;font-family:inherit;outline:none}
+input:focus,select:focus,textarea:focus{border-color:rgba(150,140,255,.6);box-shadow:0 0 0 4px rgba(124,92,255,.15)}
+button{background:linear-gradient(120deg,#4f8cff,#7c5cff);color:#fff;border:0;border-radius:999px;padding:7px 14px;cursor:pointer;margin:2px;font-family:inherit;font-size:12px;font-weight:700;box-shadow:0 8px 18px -8px rgba(110,80,255,.7)}
+button.soft{background:rgba(255,255,255,.08);border:1px solid rgba(150,140,255,.25);box-shadow:none}
+button.red{background:linear-gradient(120deg,#e11d48,#fb7185);box-shadow:0 8px 18px -8px rgba(244,63,94,.6)}
+button.big{padding:11px 22px;font-size:13px}
+table{width:100%;border-collapse:collapse}td,th{border-bottom:1px solid rgba(150,140,255,.13);padding:11px 8px;text-align:right;font-size:13px;vertical-align:top}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px}
+label{font-size:12px;color:#93a0b8;display:block;margin-bottom:5px}
+.badge{display:inline-block;padding:3px 11px;border-radius:999px;font-size:11px;font-weight:800}
+.badge.ok{background:rgba(52,211,153,.15);color:#34d399}.badge.off{background:rgba(255,255,255,.11);color:#aab}
+.badge.owner{background:rgba(245,177,76,.16);color:#f5b14c}.badge.admin{background:rgba(94,160,255,.16);color:#8db1ff}
+.mut{color:#93a0b8;font-size:11px}
+.tabs{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:16px}
+.tabs button{background:rgba(255,255,255,.06);border:1px solid rgba(150,140,255,.25);box-shadow:none;padding:9px 16px;font-size:13px}
+.tabs button.on{background:linear-gradient(120deg,#4f8cff,#7c5cff);border-color:transparent}
+.tabpage{display:none}.tabpage.on{display:block}
+#toast{position:fixed;bottom:22px;left:50%;transform:translateX(-50%) translateY(20px);background:#1a2450;border:1px solid rgba(150,140,255,.4);color:#fff;padding:10px 20px;border-radius:999px;font-size:13px;font-weight:700;opacity:0;pointer-events:none;transition:.25s;z-index:50;box-shadow:0 18px 36px -12px rgba(0,0,0,.7);max-width:92vw;text-align:center}
+#toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+.chk{display:flex;align-items:center;gap:8px;font-size:12.5px;color:#c6cdf2}
+.chk input{width:auto}
+pre.log{background:#070b18;border:1px solid rgba(150,140,255,.18);border-radius:14px;padding:14px;direction:ltr;text-align:left;font-size:11.5px;line-height:1.8;max-height:420px;overflow:auto;white-space:pre-wrap;word-break:break-all}
+.bar{height:8px;border-radius:99px;background:rgba(255,255,255,.09);overflow:hidden;direction:ltr}
+.bar i{display:block;height:100%;border-radius:99px;background:linear-gradient(90deg,#4f8cff,#8b7cf6)}
+@media (max-width:760px){ table,thead,tbody,tr,td{display:block;width:100%} thead{display:none} tr{border:1px solid rgba(150,140,255,.16);border-radius:14px;margin-bottom:12px;padding:8px} td{border-bottom:0;padding:6px 8px} body{padding:14px} }
+</style></head><body>
+<div class="wrap">
+<div class="top"><div class="brand"><div class="logoic">⚡</div><h2>ادمین‌ها و تنظیمات</h2></div>
+<div style="display:flex;gap:16px;align-items:center"><span class="mut" id="meInfo"></span><a id="usersLink" href="#">👥 اشتراک‌ها</a><a id="backLink" href="#">→ بازگشت به پنل</a></div></div>
+<div class="tabs" id="tabs"></div>
+<div id="pages"></div>
+</div>
+<div id="toast"></div>
+<script>
+var PREFIX = location.pathname.replace(/\\/manage\\/?$/, '');
+var API = PREFIX + '/api';
+document.getElementById('backLink').href = PREFIX || '/';
+document.getElementById('usersLink').href = PREFIX + '/users';
+var ME = null, SETTINGS = {};
+function H(){ return {'Content-Type':'application/json','x-bk-req':'1'}; }
+function esc(s){ return String(s==null?'':s).replace(/[&<>"]/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];}); }
+function toast(m){ var t=document.getElementById('toast'); t.textContent=m||'انجام شد'; t.classList.add('show'); setTimeout(function(){ t.classList.remove('show'); },2400); }
+function fmtDT(t){ return t ? new Date(t).toLocaleString('fa-IR') : '—'; }
+function fmtBytes(b){ if(!b) return '0 B'; var u=['B','KB','MB','GB','TB']; var i=Math.min(u.length-1, Math.floor(Math.log(b)/Math.log(1024))); return (b/Math.pow(1024,i)).toFixed(i?2:0)+' '+u[i]; }
+function api(method, path, body){
+  return fetch(API+path,{method:method,headers:H(),body:body!==undefined?JSON.stringify(body):undefined})
+    .then(function(r){ return r.json().catch(function(){return {};}).then(function(j){ if(!r.ok || j.ok===false){ toast(j.error||'خطا'); throw new Error(j.error||r.status); } return j; }); });
+}
+function copyText(s,msg){ if(navigator.clipboard && window.isSecureContext){ navigator.clipboard.writeText(s).then(function(){toast(msg||'کپی شد');},function(){fb(s,msg);}); } else fb(s,msg); }
+function fb(s,msg){ var ta=document.createElement('textarea'); ta.value=s; ta.style.position='fixed'; ta.style.opacity='0'; document.body.appendChild(ta); ta.select(); try{document.execCommand('copy');toast(msg||'کپی شد');}catch(e){toast('کپی نشد');} document.body.removeChild(ta); }
+var TABS = [];
+function addTab(id, title, ownerOnly, render){
+  TABS.push({id:id,title:title,ownerOnly:ownerOnly,render:render});
+}
+function buildTabs(){
+  var tabsEl=document.getElementById('tabs'); var pagesEl=document.getElementById('pages');
+  tabsEl.innerHTML=''; pagesEl.innerHTML='';
+  var first=true;
+  TABS.forEach(function(t){
+    if(t.ownerOnly && (!ME || ME.role!=='owner')) return;
+    var b=document.createElement('button'); b.textContent=t.title; b.id='tabbtn-'+t.id;
+    b.onclick=function(){ showTab(t.id); };
+    tabsEl.appendChild(b);
+    var d=document.createElement('div'); d.className='tabpage'; d.id='tab-'+t.id;
+    pagesEl.appendChild(d);
+    if(first){ first=false; setTimeout(function(){ showTab(t.id); },0); }
+  });
+}
+function showTab(id){
+  TABS.forEach(function(t){
+    var b=document.getElementById('tabbtn-'+t.id); var d=document.getElementById('tab-'+t.id);
+    if(b) b.className = t.id===id ? 'on' : '';
+    if(d) d.className = 'tabpage' + (t.id===id ? ' on' : '');
+  });
+  var t=TABS.filter(function(x){return x.id===id;})[0];
+  if(t) t.render(document.getElementById('tab-'+id));
+}
+function isOwner(){ return ME && ME.role==='owner'; }
+
+/* ===== حساب من ===== */
+addTab('me','👤 حساب من',false,function(el){
+  el.innerHTML =
+  '<div class="card"><h3>اطلاعات حساب</h3><div class="mut" style="font-size:13px;line-height:2">' +
+  'نام کاربری: <b dir="ltr">'+esc(ME.username)+'</b> — نقش: '+(ME.role==='owner'?'مالک پنل':'ادمین') +
+  '<br>آخرین ورود: '+fmtDT(ME.lastLoginAt)+'</div>' +
+  '<div class="grid" style="margin-top:12px"><div><label>آیدی عددی تلگرام (برای ربات مدیریت)</label>' +
+  '<input id="myTg" dir="ltr" value="'+esc(ME.telegramId||'')+'" placeholder="123456789"></div></div>' +
+  '<p><button class="big" onclick="saveProfile()">ذخیره آیدی تلگرام</button></p></div>' +
+  '<div class="card"><h3>تغییر رمز</h3><div class="grid">' +
+  '<div><label>رمز فعلی</label><input id="pwCur" type="password"></div>' +
+  '<div><label>رمز جدید (حداقل ۸ کاراکتر)</label><input id="pwNew" type="password"></div></div>' +
+  '<p><button class="big" onclick="changePw()">تغییر رمز</button></p></div>' +
+  '<div class="card"><h3>توکن API</h3><div class="mut" style="line-height:2">برای اتصال برنامه‌های دیگر به API پنل. هدر: <span dir="ltr">x-api-token</span> — توکن فقط یک بار نمایش داده می‌شود.</div>' +
+  '<p><button onclick="makeToken()">ساخت توکن جدید</button> ' +
+  (ME.hasApiToken ? '<button class="red" onclick="revokeToken()">حذف توکن فعلی</button> <span class="badge ok">توکن فعال است</span>' : '<span class="badge off">توکنی ساخته نشده</span>') +
+  '</p><div id="tokOut"></div></div>';
+});
+function saveProfile(){ api('POST','/me/profile',{telegramId:document.getElementById('myTg').value}).then(function(j){ ME=j.me; toast('ذخیره شد'); }); }
+function changePw(){ api('POST','/me/password',{current:document.getElementById('pwCur').value,password:document.getElementById('pwNew').value}).then(function(){ toast('رمز عوض شد'); document.getElementById('pwCur').value=''; document.getElementById('pwNew').value=''; }); }
+function makeToken(){ api('POST','/me/api-token',{}).then(function(j){ ME.hasApiToken=true;
+  document.getElementById('tokOut').innerHTML='<div class="mut" style="margin:8px 0">توکن جدید (همین حالا کپی کن):</div><input dir="ltr" readonly value="'+esc(j.token)+'" onclick="this.select()">'; }); }
+function revokeToken(){ if(confirm('توکن API حذف شود؟')) api('POST','/me/api-token/revoke',{}).then(function(){ ME.hasApiToken=false; showTab('me'); toast('حذف شد'); }); }
+
+/* ===== ادمین‌ها (مالک) ===== */
+addTab('admins','🛡️ ادمین‌ها',true,function(el){
+  el.innerHTML = '<div class="card"><h3>➕ ادمین جدید</h3><div class="grid">' +
+  '<div><label>نام کاربری</label><input id="naUser" dir="ltr" placeholder="ali"></div>' +
+  '<div><label>رمز (حداقل ۸ کاراکتر)</label><input id="naPw" type="text" dir="ltr"></div>' +
+  '<div><label>آیدی تلگرام (اختیاری)</label><input id="naTg" dir="ltr" placeholder="123456789"></div></div>' +
+  '<p><button class="big" onclick="createAdmin()">ساخت ادمین</button></p>' +
+  '<div class="mut">همه‌ی ادمین‌ها همه‌ی اشتراک‌ها را می‌بینند و مدیریت می‌کنند. فقط مالک می‌تواند ادمین بسازد یا تنظیمات را عوض کند.</div></div>' +
+  '<div class="card"><h3>ادمین‌های فعلی</h3><div id="adminList">در حال بارگذاری…</div></div>';
+  loadAdmins();
+});
+function loadAdmins(){
+  api('GET','/admins').then(function(j){
+    var rows=j.admins.map(function(a){
+      var perms=a.permissions||{};
+      function chk(key,label){ return '<label class="chk"><input type="checkbox" '+(perms[key]!==false?'checked':'')+' onchange="setPerm(\\''+a.id+'\\',\\''+key+'\\',this.checked)"> '+label+'</label>'; }
+      return '<tr><td><b dir="ltr">'+esc(a.username)+'</b><div class="mut">ساخته‌شده: '+fmtDT(a.createdAt)+'<br>آخرین ورود: '+fmtDT(a.lastLoginAt)+'</div></td>' +
+      '<td>'+(a.role==='owner'?'<span class="badge owner">مالک</span>':'<span class="badge admin">ادمین</span>')+' '+(a.enabled?'<span class="badge ok">فعال</span>':'<span class="badge off">غیرفعال</span>')+'</td>' +
+      '<td dir="ltr">'+esc(a.telegramId||'—')+'</td>' +
+      '<td>'+(a.role==='owner'?'<span class="mut">همه دسترسی‌ها</span>':chk('deleteUsers','حذف اشتراک')+chk('bulk','عملیات گروهی')+chk('templates','قالب‌ها')+chk('nodes','نودها'))+'</td>' +
+      '<td>' +
+      '<button class="soft" onclick="resetAdminPw(\\''+a.id+'\\',\\''+esc(a.username)+'\\')">ریست رمز</button>' +
+      '<button class="soft" onclick="editAdminTg(\\''+a.id+'\\',\\''+esc(a.telegramId||'')+'\\')">آیدی تلگرام</button>' +
+      (a.role!=='owner' ? '<button class="soft" onclick="toggleAdmin(\\''+a.id+'\\','+(!a.enabled)+')">'+(a.enabled?'غیرفعال':'فعال')+'</button>' +
+      '<button class="red" onclick="deleteAdmin(\\''+a.id+'\\',\\''+esc(a.username)+'\\')">حذف</button>' : '') +
+      '</td></tr>';
+    }).join('');
+    document.getElementById('adminList').innerHTML='<table><thead><tr><th>نام کاربری</th><th>نقش و وضعیت</th><th>تلگرام</th><th>دسترسی‌ها</th><th>عملیات</th></tr></thead><tbody>'+rows+'</tbody></table>';
+  });
+}
+function createAdmin(){
+  api('POST','/admins',{username:document.getElementById('naUser').value,password:document.getElementById('naPw').value,telegramId:document.getElementById('naTg').value})
+  .then(function(){ toast('ادمین ساخته شد'); loadAdmins(); });
+}
+function resetAdminPw(id,name){ var v=prompt('رمز جدید برای «'+name+'» (حداقل ۸ کاراکتر):'); if(v) api('POST','/admins/'+id+'/update',{password:v}).then(function(){ toast('رمز عوض شد'); }); }
+function editAdminTg(id,cur){ var v=prompt('آیدی عددی تلگرام:',cur||''); if(v!==null) api('POST','/admins/'+id+'/update',{telegramId:v}).then(function(){ toast('ذخیره شد'); loadAdmins(); }); }
+function toggleAdmin(id,en){ api('POST','/admins/'+id+'/update',{enabled:en}).then(loadAdmins); }
+function deleteAdmin(id,name){ if(confirm('ادمین «'+name+'» حذف شود؟ اشتراک‌ها سر جایشان می‌مانند.')) api('POST','/admins/'+id+'/delete',{}).then(function(){ toast('حذف شد'); loadAdmins(); }); }
+function setPerm(id,key,val){
+  api('GET','/admins').then(function(j){
+    var a=j.admins.filter(function(x){return x.id===id;})[0]; if(!a) return;
+    var p=a.permissions||{}; p[key]=val;
+    api('POST','/admins/'+id+'/update',{permissions:p}).then(function(){ toast('دسترسی به‌روز شد'); });
+  });
+}
+
+/* ===== لاگ فعالیت (مالک) ===== */
+addTab('audit','🧾 لاگ فعالیت',true,function(el){
+  el.innerHTML='<div class="card"><h3>چه کسی چه کاری کرد</h3><div id="auditList">در حال بارگذاری…</div></div>';
+  api('GET','/audit?limit=300').then(function(j){
+    if(!j.rows.length){ document.getElementById('auditList').innerHTML='<div class="mut">هنوز فعالیتی ثبت نشده.</div>'; return; }
+    document.getElementById('auditList').innerHTML='<table><thead><tr><th>زمان</th><th>ادمین</th><th>کار</th><th>جزئیات</th></tr></thead><tbody>'+
+      j.rows.map(function(r){ return '<tr><td>'+fmtDT(r.t)+'</td><td><b dir="ltr">'+esc(r.actor)+'</b></td><td>'+esc(r.action)+'</td><td>'+esc(r.detail)+'</td></tr>'; }).join('')+
+      '</tbody></table>';
+  });
+});
+
+api('GET','/me').then(function(j){
+  ME=j.me; SETTINGS=j.settings||{};
+  document.getElementById('meInfo').textContent = ME.username + (ME.role==='owner' ? ' (مالک)' : ' (ادمین)');
+  buildTabs();
+}).catch(function(){ location.href = PREFIX + '/login'; });
+</script></body></html>
+`;
+
 function startPlasmaTelegramBot(opts) {
   const token = process.env.TELEGRAM_BOT_TOKEN || '';
   const adminIds = new Set(String(process.env.TELEGRAM_ADMIN_ID || '').split(',').map(x => x.trim()).filter(Boolean));
@@ -5921,6 +6426,7 @@ async function startGate(userConfig = {}) {
   // 3. Persistent state
   const stateMgr = new StateManager(config.paths, config);
   const state = stateMgr.loadOrCreate();
+  BkPanel.init(config.paths.dataDir);
   BkUsers.init(config.paths.dataDir);
   BkActivity.init(config.paths.dataDir, (process.env.PLASMA_ROLE || '').toLowerCase() !== 'node');
   BkUsers.setDefaultUuid(state.uuid);
