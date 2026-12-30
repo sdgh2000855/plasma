@@ -5520,9 +5520,15 @@ function bkSubPageHtml(view, nodes, subUrl) {
   }).replace(/</g, '\\u003c');
   const cfgJson = JSON.stringify((nodes || []).map(n => ({ name: n.name || '', type: n.type || '', uri: n.uri || '' })).filter(n => n.uri)).replace(/</g, '\\u003c');
   const subJson = JSON.stringify({ main: subUrl, raw: subUrl + '/raw', clash: subUrl + '/clash', sb: subUrl + '/sb' }).replace(/</g, '\\u003c');
+  const bkSet = BkPanel.settings();
+  const bkEscHtml = (x) => String(x || '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const supportHtml = bkSet.supportUrl
+    ? '<div style="text-align:center;margin-top:16px"><a href="' + bkEscHtml(bkSet.supportUrl) + '" target="_blank" rel="noopener" style="display:inline-block;padding:11px 26px;border-radius:999px;background:linear-gradient(120deg,#4f8cff,#7c5cff);color:#fff;text-decoration:none;font-weight:800;font-size:13.5px">💬 پشتیبانی</a></div>'
+    : '';
+  const brandTitle = bkEscHtml(bkSet.panelTitle || 'Plasma');
   return `<!DOCTYPE html>
 <html lang="fa" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin><link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/rastikerdar/vazirmatn@v33.003/Vazirmatn-font-face.css">
-<title>اطلاعات اشتراک | Plasma</title>
+<title>اطلاعات اشتراک | ${brandTitle}</title>
 <style>${BK_FONT_CSS}
 .hero h1,.card h3,.ring .p,.tile .val{font-family:'Morabba','IRANSansX',sans-serif}
 *{box-sizing:border-box}html{background:#060913}body{font-family:'IRANSansX',Vazirmatn,Tahoma,sans-serif;background:radial-gradient(1000px 560px at 8% -10%,rgba(94,160,255,.15),transparent 60%),radial-gradient(900px 620px at 108% -4%,rgba(124,92,255,.25),transparent 55%),radial-gradient(760px 520px at 50% 118%,rgba(45,212,191,.09),transparent 60%),linear-gradient(165deg,#060913,#0b1122);color:#eef0ff;margin:0;padding:26px 16px 44px;min-height:100vh}
@@ -5584,7 +5590,7 @@ button.green{background:linear-gradient(120deg,#0ea873,#2ecc71);width:100%;paddi
 #qrM .t{margin-bottom:12px;font-weight:700;font-size:14px;word-break:break-all}
 @media (max-width:520px){.tiles{grid-template-columns:1fr 1fr}.ringwrap{justify-content:center}}
 </style></head><body><div class="wrap">
-<div class="brand">P L A S M A</div>
+<div class="brand">${brandTitle}</div>
 <div class="hero"><div class="hrow">
 <div class="avatar" id="avatar">P</div>
 <div style="flex:1;min-width:0"><h1 id="subName">—</h1><div class="sub2">اشتراک اینترنت Plasma</div></div>
@@ -5612,6 +5618,7 @@ button.green{background:linear-gradient(120deg,#0ea873,#2ecc71);width:100%;paddi
 </div>
 <div id="toast">کپی شد!</div>
 <div id="qrM"><div class="box"><div class="t" id="qrT"></div><img id="qrI" width="230" height="230" alt="QR"><div style="margin-top:14px"><button class="soft" onclick="closeQr()">بستن</button></div></div></div>
+${supportHtml}
 <script>
 var VIEW = ${viewJson};
 var CFGS = ${cfgJson};
@@ -5735,7 +5742,8 @@ const BK_OVERVIEW_HTML = `<style>
       var loc = (j.local||{});
       var tr = j.traffic || { today:0, month:0 };
       wrap.innerHTML =
-        card('👥','pov-i1', j.users.total + ' <span style="font-size:.7rem;opacity:.7">(' + j.users.active + ' فعال)</span>', 'اشتراک‌ها — مدیریت', '/__PANEL__/users') +
+        card('👥','pov-i1', j.users.total + ' <span style="font-size:.7rem;opacity:.7">(' + j.users.active + ' فعال، ' + (j.users.online||0) + ' آنلاین)</span>', 'اشتراک‌ها — مدیریت', '/__PANEL__/users') +
+        ((j.warnings && j.warnings.length) ? card('⚠️','pov-i4', j.warnings.length, 'اشتراک نزدیک اتمام', '/__PANEL__/users') : '') +
         card('💾','pov-i2', fmtBytes(j.users.usedBytes), 'مصرف اشتراک‌ها') +
         card('📈','pov-i3', fmtBytes(tr.today), 'ترافیک امروز سرور') +
         card('🗓️','pov-i4', fmtBytes(tr.month), 'ترافیک این ماه') +
@@ -6850,6 +6858,8 @@ function restoreBackup(inp){ var f=inp.files&&inp.files[0]; if(!f) return;
 api('GET','/me').then(function(j){
   ME=j.me; SETTINGS=j.settings||{};
   document.getElementById('meInfo').textContent = ME.username + (ME.role==='owner' ? ' (مالک)' : ' (ادمین)');
+  var accents={violet:'#7c5cff',blue:'#4f8cff',teal:'#0ea5a4',rose:'#e11d48',amber:'#d97706'};
+  if(SETTINGS.accent && accents[SETTINGS.accent]) document.documentElement.style.setProperty('--accent', accents[SETTINGS.accent]);
   buildTabs();
 }).catch(function(){ location.href = PREFIX + '/login'; });
 </script></body></html>
@@ -6858,7 +6868,17 @@ api('GET','/me').then(function(j){
 function startPlasmaTelegramBot(opts) {
   const token = process.env.TELEGRAM_BOT_TOKEN || '';
   const adminIds = new Set(String(process.env.TELEGRAM_ADMIN_ID || '').split(',').map(x => x.trim()).filter(Boolean));
-  if (!token || !adminIds.size) return;
+  if (!token) return;
+  // Admins are resolved per message: panel admin accounts (telegramId field)
+  // first, then the TELEGRAM_ADMIN_ID env list as owner fallback. Every admin
+  // sees and manages ALL subscriptions.
+  const resolveActor = (fromId) => {
+    const a = BkPanel.byTelegramId(fromId);
+    if (a) return a;
+    if (adminIds.has(String(fromId))) return BkPanel.owner() || { id: 'owner', username: 'admin', role: 'owner' };
+    return null;
+  };
+  const auditBot = (actor, action, detail) => { try { BkPanel.audit(actor ? actor.username : 'تلگرام', action, detail); } catch (_) {} };
   if ((process.env.PLASMA_ROLE || '').toLowerCase() === 'node') return;
   const config = opts.config || {};
   const base = (process.env.BOT_PUBLIC_URL || '').replace(/\/+$/, '') ||
@@ -6885,7 +6905,7 @@ function startPlasmaTelegramBot(opts) {
   const mainKb = () => ({ inline_keyboard: [
     [{ text: '📊 گزارش کلی', callback_data: 'report' }],
     [{ text: '👥 اشتراک‌ها', callback_data: 'users' }, { text: '➕ ساخت اشتراک', callback_data: 'new' }],
-    [{ text: '🖥 وضعیت نودها', callback_data: 'nodes' }]
+    [{ text: '🧩 ساخت با قالب', callback_data: 'tpl' }, { text: '🖥 وضعیت نودها', callback_data: 'nodes' }]
   ]});
   async function tg(method, body) {
     const r = await fetch(API + method, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body || {}) });
@@ -6924,7 +6944,12 @@ function startPlasmaTelegramBot(opts) {
     } catch (_) {}
     const nodes = BkNodes.list();
     const nodesTxt = nodes.length ? nodes.map(n => '\n🖥 ' + n.name + ' ' + (n.flag || '') + ': ' + (Date.now() - (n.lastSeen || 0) < 180000 ? '🟢 آنلاین' : '🔴 آفلاین')).join('') : '\n🖥 نودی ثبت نشده';
-    return send(chatId, '📊 گزارش Plasma\n👥 اشتراک‌ها: ' + users.length + ' (فعال: ' + active + ')\n💾 مجموع مصرف اشتراک‌ها: ' + fmtGB(sumUsed) + traffic + nodesTxt + '\n⏱ آپتایم: ' + Math.floor(process.uptime() / 60) + ' دقیقه');
+    const online = users.filter(u => u.lastActiveAt && Date.now() - u.lastActiveAt < 180000).length;
+    const warns = users.filter(u => u.enabled && BkUsers.isAllowed(u) &&
+      ((u.expiresAt && u.expiresAt - Date.now() < 3 * 86400000) ||
+       (u.quotaBytes > 0 && (u.usedBytes || 0) / u.quotaBytes >= 0.8)));
+    const warnTxt = warns.length ? '\n⚠️ نزدیک اتمام: ' + warns.map(u => u.name).join('، ') : '';
+    return send(chatId, '📊 گزارش Plasma\n👥 اشتراک‌ها: ' + users.length + ' (فعال: ' + active + '، آنلاین: ' + online + ')\n💾 مجموع مصرف اشتراک‌ها: ' + fmtGB(sumUsed) + traffic + nodesTxt + warnTxt + '\n⏱ آپتایم: ' + Math.floor(process.uptime() / 60) + ' دقیقه');
   }
   function showNodes(chatId) {
     const nodes = BkNodes.list();
@@ -6933,7 +6958,7 @@ function startPlasmaTelegramBot(opts) {
     return send(chatId, txt);
   }
   const changed = () => { if (opts.reloadEngines) { try { opts.reloadEngines(); } catch (_) {} } };
-  async function handleCallback(q) {
+  async function handleCallback(q, actor) {
     const chatId = q.message && q.message.chat && q.message.chat.id;
     const data = q.data || '';
     tg('answerCallbackQuery', { callback_query_id: q.id }).catch(() => {});
@@ -6944,28 +6969,49 @@ function startPlasmaTelegramBot(opts) {
     if (cmd === 'users') return showUsers(chatId);
     if (cmd === 'nodes') return showNodes(chatId);
     if (cmd === 'new') { flows.set(chatId, { step: 'name' }); return send(chatId, '➕ ساخت اشتراک جدید\nاسم اشتراک رو بفرست (مثلاً: علی):', { inline_keyboard: [[{ text: '❌ لغو', callback_data: 'menu' }]] }); }
+    if (cmd === 'tpl') {
+      const tpls = BkPanel.templates();
+      if (!tpls.length) return send(chatId, '🧩 قالبی ساخته نشده. از پنل، بخش قالب‌ها بساز.');
+      return send(chatId, '🧩 یک قالب انتخاب کن:', { inline_keyboard: tpls.map(t => [{ text: t.name, callback_data: 'tpluse:' + t.id }]).concat([[{ text: '🏠 منوی اصلی', callback_data: 'menu' }]]) });
+    }
+    if (cmd === 'tpluse') {
+      const t = BkPanel.templates().find(x => x.id === arg);
+      if (!t) return send(chatId, 'این قالب دیگه نیست.');
+      flows.set(chatId, { step: 'tplname', gb: t.quotaGB, days: t.days });
+      return send(chatId, '🧩 قالب «' + t.name + '»\nاسم اشتراک رو بفرست:', { inline_keyboard: [[{ text: '❌ لغو', callback_data: 'menu' }]] });
+    }
     if (cmd === 'u') return showUser(chatId, arg);
     if (cmd === 'link') {
       const u = BkUsers.list().find(x => x.id === arg);
       if (u) await send(chatId, '🔗 لینک اشتراک «' + u.name + '»:\n' + base + '/u/' + u.token + '\n\nلینک Clash:\n' + base + '/u/' + u.token + '/clash');
       return;
     }
-    if (cmd === 'addgb') { BkUsers.update(arg, { addGB: 10 }); changed(); await send(chatId, '✅ ۱۰ گیگ اضافه شد.'); return showUser(chatId, arg); }
-    if (cmd === 'adddays') { BkUsers.update(arg, { addDays: 30 }); changed(); await send(chatId, '✅ ۳۰ روز اضافه شد.'); return showUser(chatId, arg); }
-    if (cmd === 'reset') { BkUsers.update(arg, { resetUsage: true }); changed(); await send(chatId, '✅ مصرف ریست شد.'); return showUser(chatId, arg); }
-    if (cmd === 'toggle') { const u = BkUsers.list().find(x => x.id === arg); if (u) { BkUsers.update(arg, { enabled: !u.enabled }); changed(); } return showUser(chatId, arg); }
+    if (cmd === 'addgb') { const u0 = BkUsers.find(arg); BkUsers.update(arg, { addGB: 10 }); auditBot(actor, 'افزودن حجم از تلگرام', u0 ? u0.name : arg); changed(); await send(chatId, '✅ ۱۰ گیگ اضافه شد.'); return showUser(chatId, arg); }
+    if (cmd === 'adddays') { const u0 = BkUsers.find(arg); BkUsers.update(arg, { addDays: 30 }); auditBot(actor, 'تمدید از تلگرام', u0 ? u0.name : arg); changed(); await send(chatId, '✅ ۳۰ روز اضافه شد.'); return showUser(chatId, arg); }
+    if (cmd === 'reset') { const u0 = BkUsers.find(arg); BkUsers.update(arg, { resetUsage: true }); auditBot(actor, 'ریست مصرف از تلگرام', u0 ? u0.name : arg); changed(); await send(chatId, '✅ مصرف ریست شد.'); return showUser(chatId, arg); }
+    if (cmd === 'toggle') { const u = BkUsers.list().find(x => x.id === arg); if (u) { BkUsers.update(arg, { enabled: !u.enabled }); auditBot(actor, u.enabled ? 'فعال‌سازی از تلگرام' : 'غیرفعال‌سازی از تلگرام', u.name); changed(); } return showUser(chatId, arg); }
     if (cmd === 'del') return send(chatId, '⚠️ اشتراک حذف بشه؟ این کار برگشت نداره.', { inline_keyboard: [[{ text: '🗑 بله، حذف کن', callback_data: 'delok:' + arg }], [{ text: '🔙 برگرد', callback_data: 'u:' + arg }]] });
-    if (cmd === 'delok') { BkUsers.remove(arg); changed(); await send(chatId, '🗑 اشتراک حذف شد.'); return showUsers(chatId); }
+    if (cmd === 'delok') { const u0 = BkUsers.find(arg); BkUsers.remove(arg); auditBot(actor, 'حذف اشتراک از تلگرام', u0 ? u0.name : arg); changed(); await send(chatId, '🗑 اشتراک حذف شد.'); return showUsers(chatId); }
   }
   async function handleMessage(msg) {
     const chatId = msg.chat && msg.chat.id;
     const fromId = msg.from && String(msg.from.id);
     if (!chatId) return;
-    if (!adminIds.has(fromId)) { await send(chatId, '⛔️ این ربات خصوصیه.'); return; }
+    const actor = resolveActor(fromId);
+    if (!actor) { await send(chatId, '⛔️ این ربات خصوصیه.\nآیدی عددی تلگرامت: ' + fromId + '\nمالک پنل می‌تونه این آیدی رو توی حساب ادمینت ثبت کنه.'); return; }
     const text = String(msg.text || '').trim();
     const flow = flows.get(chatId);
-    if (text === '/start' || text === '/menu') { flows.delete(chatId); return send(chatId, 'سلام 👋 به پنل مدیریت Plasma خوش اومدی.'); }
+    if (text === '/start' || text === '/menu') { flows.delete(chatId); return send(chatId, 'سلام ' + actor.username + ' 👋 به پنل مدیریت Plasma خوش اومدی.'); }
     if (flow) {
+      if (flow.step === 'tplname') {
+        if (text.length < 1) return send(chatId, 'یه اسم بفرست:');
+        flows.delete(chatId);
+        const u = BkUsers.create({ name: text.slice(0, 60), quotaGB: flow.gb, days: flow.days, createdBy: actor.id });
+        auditBot(actor, 'ساخت اشتراک با قالب از تلگرام', u.name);
+        changed();
+        await send(chatId, '✅ اشتراک ساخته شد!\n\n' + userText(u) + '\n\n🔗 لینک اشتراک:\n' + base + '/u/' + u.token);
+        return showUser(chatId, u.id);
+      }
       if (flow.step === 'name') {
         if (text.length < 1) return send(chatId, 'یه اسم بفرست:');
         flow.name = text.slice(0, 60); flow.step = 'gb';
@@ -6981,7 +7027,8 @@ function startPlasmaTelegramBot(opts) {
         const days = Number(text.replace(/[^\d]/g, ''));
         if (!isFinite(days) || days < 0) return send(chatId, 'فقط عدد بفرست (۰ = نامحدود):');
         flows.delete(chatId);
-        const u = BkUsers.create({ name: flow.name, quotaGB: flow.gb, days });
+        const u = BkUsers.create({ name: flow.name, quotaGB: flow.gb, days, createdBy: actor.id });
+        auditBot(actor, 'ساخت اشتراک از تلگرام', u.name);
         changed();
         await send(chatId, '✅ اشتراک ساخته شد!\n\n' + userText(u) + '\n\n🔗 لینک اشتراک:\n' + base + '/u/' + u.token);
         return showUser(chatId, u.id);
@@ -7007,7 +7054,8 @@ function startPlasmaTelegramBot(opts) {
           offset = up.update_id + 1;
           try {
             if (up.callback_query) {
-              if (adminIds.has(String(up.callback_query.from.id))) await handleCallback(up.callback_query);
+              const actor = resolveActor(String(up.callback_query.from.id));
+              if (actor) await handleCallback(up.callback_query, actor);
             } else if (up.message) await handleMessage(up.message);
           } catch (e) { Logger.warn('Telegram bot update error: ' + e.message); }
         }
@@ -7016,7 +7064,35 @@ function startPlasmaTelegramBot(opts) {
       }
     }
   })();
-  Logger.info('Telegram bot started (admin-only management).');
+  // Notifications: quota/expiry blocks and near-limit warnings, to every admin.
+  const notified = new Map();
+  const notifyAdmins = (text) => {
+    const targets = new Set(adminIds);
+    for (const a of BkPanel.admins()) if (a.enabled !== false && a.telegramId) targets.add(a.telegramId);
+    for (const id of targets) send(id, text, { inline_keyboard: [[{ text: '👥 اشتراک‌ها', callback_data: 'users' }]] });
+  };
+  const checkNotify = () => {
+    const today = new Date().toISOString().slice(0, 10);
+    for (const u of BkUsers.list()) {
+      const kinds = [];
+      if (u.enabled && u.expiresAt && Date.now() >= u.expiresAt) kinds.push(['expired', '⏰ اشتراک «' + u.name + '» منقضی شد.']);
+      else if (u.enabled && u.quotaBytes > 0 && (u.usedBytes || 0) >= u.quotaBytes) kinds.push(['quota', '📊 حجم اشتراک «' + u.name + '» تمام شد.']);
+      else if (u.enabled && BkUsers.isAllowed(u)) {
+        if (u.expiresAt && u.expiresAt - Date.now() < 3 * 86400000) kinds.push(['warn-exp', '⚠️ اشتراک «' + u.name + '» کمتر از ۳ روز دیگر منقضی می‌شود.']);
+        if (u.quotaBytes > 0 && (u.usedBytes || 0) / u.quotaBytes >= 0.8) kinds.push(['warn-vol', '⚠️ مصرف اشتراک «' + u.name + '» به ' + Math.round((u.usedBytes || 0) / u.quotaBytes * 100) + '٪ حجم رسیده.']);
+      }
+      for (const [kind, text] of kinds) {
+        const key = u.id + ':' + kind + ':' + today;
+        if (notified.has(key)) continue;
+        notified.set(key, 1);
+        notifyAdmins(text);
+      }
+    }
+    if (notified.size > 2000) notified.clear();
+  };
+  const notifyTimer = setInterval(() => { try { checkNotify(); } catch (_) {} }, 60000);
+  if (notifyTimer.unref) notifyTimer.unref();
+  Logger.info('Telegram bot started (multi-admin management + notifications).');
 }
 
 async function startGate(userConfig = {}) {
