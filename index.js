@@ -4071,14 +4071,86 @@ function createHttpPanel(config, stateManager, engineStatusGetter, resolvedHostG
     }
     return nodes;
   };
+  const BK_PROTOCOL_TYPES = ['VLESS-WS', 'VLESS-WS-TLS', 'VLESS-HTTPUpgrade', 'VLESS-HTTPUpgrade-TLS', 'VLESS-XHTTP', 'VLESS-XHTTP-TLS',
+    'VLESS-gRPC', 'VLESS-gRPC-TLS', 'VMess-WS', 'VMess-WS-TLS', 'VMess-HTTPUpgrade', 'Trojan-WS', 'Trojan-WS-TLS',
+    'Trojan-HTTPUpgrade', 'Trojan-gRPC-TLS', 'Shadowsocks-WS', 'Shadowsocks', 'VLESS-REALITY', 'ShadowTLS-VLESS', 'WireGuard', 'TUIC'];
+  const bkFmtBytes = (b) => {
+    b = Number(b) || 0;
+    const u = ['B', 'KB', 'MB', 'GB', 'TB'];
+    let i = 0;
+    while (b >= 1024 && i < u.length - 1) { b /= 1024; i++; }
+    return (i === 0 ? b.toFixed(0) : b.toFixed(b >= 100 ? 0 : b >= 10 ? 1 : 2)) + ' ' + u[i];
+  };
+  const bkRenameNode = (node, name) => {
+    const n = JSON.parse(JSON.stringify(node || {}));
+    n.name = name;
+    if (n.uri && n.uri.startsWith('vmess://')) {
+      try {
+        const j = JSON.parse(Buffer.from(n.uri.slice(8), 'base64').toString('utf8'));
+        if (j && typeof j === 'object') { j.ps = name; n.uri = 'vmess://' + Buffer.from(JSON.stringify(j), 'utf8').toString('base64'); }
+      } catch (_) {}
+    } else if (n.uri && n.uri.includes('#')) {
+      n.uri = n.uri.slice(0, n.uri.indexOf('#') + 1) + urlSafeEncode(name);
+    }
+    if (n.clash) n.clash.name = name;
+    if (Array.isArray(n.singboxOutbound)) {
+      for (const o of n.singboxOutbound) if (o && o.tag) o.tag = name;
+      n.singboxJson = JSON.stringify(n.singboxOutbound, null, 2);
+    }
+    return n;
+  };
+  const bkRemark = (tpl, user, node, loc) => {
+    const u = user || {};
+    const days = u.expiresAt ? Math.max(0, Math.ceil((u.expiresAt - Date.now()) / 86400000)) : null;
+    const vars = {
+      USERNAME: u.name || '', DATA_USAGE: bkFmtBytes(u.usedBytes || 0),
+      DATA_LIMIT: u.quotaBytes > 0 ? bkFmtBytes(u.quotaBytes) : '∞',
+      DATA_LEFT: u.quotaBytes > 0 ? bkFmtBytes(Math.max(0, u.quotaBytes - (u.usedBytes || 0))) : '∞',
+      USAGE_PERCENTAGE: u.quotaBytes > 0 ? Math.min(100, Math.round((u.usedBytes || 0) / u.quotaBytes * 100)) + '٪' : '۰٪',
+      DAYS_LEFT: days === null ? '∞' : String(days),
+      EXPIRE_DATE: u.expiresAt ? new Date(u.expiresAt).toISOString().slice(0, 10) : '∞',
+      PROTOCOL: (node && node.type) || '', TRANSPORT: (node && node.type) || '',
+      LOCATION: (loc && loc.name) || '', FLAG: (loc && loc.flag) || '',
+      STATUS: BkUsers.isAllowed(u) ? 'فعال' : 'غیرفعال',
+      ADMIN_USERNAME: (() => { const a = BkPanel.byId(u.createdBy || 'owner'); return a ? a.username : ''; })()
+    };
+    return String(tpl).replace(/\{([A-Z_]+)\}/g, (m, k) => (vars[k] !== undefined ? vars[k] : m)).slice(0, 120);
+  };
   const bkCollectNodes = (req, user, compat) => {
+    const settings = BkPanel.settings();
+    const protos = settings.protocols || {};
+    const protoOk = (n) => protos[n.type] !== false;
     let out = bkRenameLoc(bkGenFor(req, user, null).getAllNodes({ compat, allowLocalHostLinks: true }), bkLocLabel(BK_LOC));
     let remotes = [];
     try { remotes = BkNodes.fresh(); } catch (_) {}
     for (const nd of remotes) {
       try { out = out.concat(bkRenameLoc(bkGenFor(req, user, nd).getAllNodes({ compat, allowLocalHostLinks: true }), bkLocLabel(nd))); } catch (_) {}
     }
+    // Extra hosts (remark/address/port entries managed in the panel)
+    for (const h of BkPanel.hosts()) {
+      if (h.enabled === false || !h.address) continue;
+      const ep = { host: h.address, port: parseInt(h.port, 10) || config.publicPort, name: h.name || 'Host', flag: h.flag || '' };
+      try {
+        let nodes = bkGenFor(req, user, ep).getAllNodes({ compat, allowLocalHostLinks: true });
+        nodes = nodes.map(n => bkRenameNode(n, h.remark
+          ? bkRemark(h.remark, user, n, ep)
+          : 'Plasma - ' + bkLocLabel(ep) + ' - ' + String(n.type || '').replace(/^Plasma - /, '')));
+        out = out.concat(nodes);
+      } catch (_) {}
+    }
     if (user) out = out.filter(n => n.type !== 'VLESS-gRPC');
+    out = out.filter(protoOk);
+    if (settings.remarkTemplate && user) {
+      out = out.map(n => bkRenameNode(n, bkRemark(settings.remarkTemplate, user, n, BK_LOC)));
+    }
+    // Usage-info config first in every subscription (a real config entry).
+    if (user && settings.usageInfoFirst !== false && out.length) {
+      const days = user.expiresAt ? Math.max(0, Math.ceil((user.expiresAt - Date.now()) / 86400000)) : null;
+      const remark = '📊 مصرف ' + bkFmtBytes(user.usedBytes || 0) + ' از ' +
+        (user.quotaBytes > 0 ? bkFmtBytes(user.quotaBytes) : '∞') +
+        (days !== null ? ' • ' + days + ' روز مانده' : '');
+      out = [bkRenameNode(out[0], remark)].concat(out);
+    }
     return out;
   };
   // Node control API (shared secret): nodes register, pull the user bundle, report usage.
@@ -4108,6 +4180,7 @@ function createHttpPanel(config, stateManager, engineStatusGetter, resolvedHostG
       BkUsers.applySeen(id, Math.floor(Number(s.s) || 0), Math.floor(Number(s.a) || 0));
     }
     if (req.body && Array.isArray(req.body.acts)) BkActivity.ingest(req.body.acts);
+    if (req.body && req.body.nodeId && applied > 0) BkNodes.addTraffic(String(req.body.nodeId).slice(0, 64), applied);
     res.json({ ok: true, applied });
   });
   const bkSendUserSub = (req, res, format) => {
@@ -4125,8 +4198,10 @@ function createHttpPanel(config, stateManager, engineStatusGetter, resolvedHostG
     if (!BkUsers.isAllowed(user)) { res.status(403).type('text/plain').send('Subscription is not active (expired, over quota or disabled).'); return; }
     const builder = bkGenFor(req, user, null);
     res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Profile-Update-Interval', '24');
-    res.setHeader('profile-title', 'base64:' + Buffer.from(String(user.name || 'Plasma'), 'utf8').toString('base64'));
+    const bkSet = BkPanel.settings();
+    res.setHeader('Profile-Update-Interval', String(bkSet.updateIntervalHours || 24));
+    res.setHeader('profile-title', 'base64:' + Buffer.from(String(bkSet.profileTitle || user.name || 'Plasma'), 'utf8').toString('base64'));
+    if (bkSet.supportUrl) res.setHeader('support-url', bkSet.supportUrl);
     // Unlimited follows the standard Subscription-Userinfo convention: total=0 means
     // unlimited, so clients (Happ, v2rayN, ...) render "used / ∞" instead of a fake
     // 1 TB cap; expire is sent only when the subscription actually expires.
@@ -4151,18 +4226,234 @@ function createHttpPanel(config, stateManager, engineStatusGetter, resolvedHostG
   app.get('/u/:token/clash', (req, res) => bkSendUserSub(req, res, 'clash'));
   app.get('/u/:token/sb', (req, res) => bkSendUserSub(req, res, 'sb'));
 
+
+  // ===== Templates / bulk / import-export / nodes / settings / system / backup =====
+  const bkUserView = (u) => {
+    const v = BkUsers.publicView(u);
+    const a = BkPanel.byId(u.createdBy || 'owner');
+    v.createdByName = a ? a.username : '';
+    v.online = !!(u.lastActiveAt && Date.now() - u.lastActiveAt < 180000);
+    return v;
+  };
+  app.get(`/${panelPath}/api/templates`, bkSessionOnly, (req, res) => {
+    res.json({ ok: true, templates: BkPanel.templates() });
+  });
+  app.post(`/${panelPath}/api/templates`, bkSessionOnly, bkPerm('templates'), bkSameOrigin, express.json({ limit: '16kb' }), (req, res) => {
+    const list = Array.isArray((req.body || {}).templates) ? req.body.templates : null;
+    if (!list) return res.status(400).json({ ok: false, error: 'قالب‌ها نامعتبر است' });
+    const clean = list.slice(0, 50).map(t => ({
+      id: String(t.id || ('t' + crypto.randomBytes(3).toString('hex'))).slice(0, 24),
+      name: String(t.name || 'قالب').slice(0, 60),
+      quotaGB: Math.max(0, parseFloat(t.quotaGB) || 0),
+      days: Math.max(0, parseFloat(t.days) || 0)
+    }));
+    BkPanel.saveTemplates(clean);
+    bkAudit(req, 'ویرایش قالب‌ها', clean.length + ' قالب');
+    res.json({ ok: true, templates: clean });
+  });
+  app.post(`/${panelPath}/api/users/bulk`, bkSessionOnly, bkPerm('bulk'), bkSameOrigin, express.json({ limit: '32kb' }), (req, res) => {
+    const b = req.body || {};
+    const ids = Array.isArray(b.ids) ? b.ids.slice(0, 500) : [];
+    const action = String(b.action || '');
+    if (action === 'delete' && !BkPanel.can(req.bkAdmin, 'deleteUsers')) {
+      return res.status(403).json({ ok: false, error: 'این دسترسی برای حساب شما بسته است' });
+    }
+    let done = 0;
+    for (const id of ids) {
+      const u = BkUsers.find(id);
+      if (!u) continue;
+      if (action === 'delete') { if (BkUsers.remove(id)) done++; }
+      else if (action === 'enable') { BkUsers.update(id, { enabled: true }); done++; }
+      else if (action === 'disable') { BkUsers.update(id, { enabled: false }); done++; }
+      else if (action === 'reset') { BkUsers.update(id, { resetUsage: true }); done++; }
+      else if (action === 'extend') { BkUsers.update(id, { addDays: parseFloat(b.days) || 0 }); done++; }
+      else if (action === 'add-volume') { BkUsers.update(id, { addGB: parseFloat(b.gb) || 0 }); done++; }
+    }
+    bkAudit(req, 'عملیات گروهی اشتراک', action + ' × ' + done);
+    if (bkHooks.reloadEngines) bkHooks.reloadEngines();
+    res.json({ ok: true, done });
+  });
+  app.post(`/${panelPath}/api/users/bulk-create`, bkSessionOnly, bkSameOrigin, express.json({ limit: '8kb' }), (req, res) => {
+    const b = req.body || {};
+    const count = Math.min(200, Math.max(1, parseInt(b.count, 10) || 1));
+    const prefix = String(b.prefix || 'کاربر').slice(0, 30);
+    const made = [];
+    for (let i = 0; i < count; i++) {
+      const name = prefix + '-' + crypto.randomBytes(3).toString('hex');
+      const u = BkUsers.create({ name, quotaGB: parseFloat(b.quotaGB) || 0, days: parseFloat(b.days) || 0,
+        createdBy: req.bkAdmin.id, resetStrategy: b.resetStrategy });
+      made.push(bkUserView(u));
+    }
+    bkAudit(req, 'ساخت گروهی اشتراک', count + ' اشتراک');
+    if (bkHooks.reloadEngines) bkHooks.reloadEngines();
+    res.json({ ok: true, users: made });
+  });
+  app.get(`/${panelPath}/api/users/export`, bkSessionOnly, (req, res) => {
+    const rows = BkUsers.list().map(u => ({
+      name: u.name, quotaGB: u.quotaBytes > 0 ? +(u.quotaBytes / 1073741824).toFixed(3) : 0,
+      daysLeft: u.expiresAt ? Math.max(0, Math.ceil((u.expiresAt - Date.now()) / 86400000)) : 0,
+      usedBytes: u.usedBytes || 0, enabled: u.enabled !== false, note: u.note || '',
+      resetStrategy: u.resetStrategy || 'none', token: u.token, uuid: u.uuid
+    }));
+    bkAudit(req, 'خروجی اشتراک‌ها', rows.length + ' اشتراک');
+    res.setHeader('Content-Disposition', 'attachment; filename="plasma-subscriptions.json"');
+    res.json({ ok: true, exportedAt: new Date().toISOString(), users: rows });
+  });
+  app.post(`/${panelPath}/api/users/import`, bkSessionOnly, bkSameOrigin, express.json({ limit: '512kb' }), (req, res) => {
+    const list = Array.isArray((req.body || {}).users) ? req.body.users.slice(0, 500) : null;
+    if (!list) return res.status(400).json({ ok: false, error: 'فایل نامعتبر است' });
+    let made = 0;
+    for (const r of list) {
+      if (!r || !r.name) continue;
+      BkUsers.create({ name: String(r.name).slice(0, 60), quotaGB: parseFloat(r.quotaGB) || 0,
+        days: parseFloat(r.daysLeft !== undefined ? r.daysLeft : r.days) || 0,
+        createdBy: req.bkAdmin.id, note: r.note, resetStrategy: r.resetStrategy });
+      made++;
+    }
+    bkAudit(req, 'ورود اشتراک‌ها', made + ' اشتراک');
+    if (bkHooks.reloadEngines) bkHooks.reloadEngines();
+    res.json({ ok: true, made });
+  });
+  app.get(`/${panelPath}/api/users/:id/configs`, bkSessionOnly, (req, res) => {
+    const u = BkUsers.find(req.params.id);
+    if (!u) return res.status(404).json({ ok: false, error: 'user not found' });
+    const nodes = bkCollectNodes(req, u, 'v2ray');
+    res.json({ ok: true, configs: nodes.map(n => ({ name: n.name, type: n.type, uri: n.uri })) });
+  });
+  app.get(`/${panelPath}/api/nodes`, bkSessionOnly, (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ok: true, nodes: BkNodes.list().map(n => BkNodes.pub(n)),
+      local: { name: BK_LOC.name, flag: BK_LOC.flag } });
+  });
+  app.post(`/${panelPath}/api/nodes`, bkSessionOnly, bkPerm('nodes'), bkSameOrigin, express.json({ limit: '4kb' }), (req, res) => {
+    const nd = BkNodes.addManual(req.body || {});
+    if (!nd) return res.status(400).json({ ok: false, error: 'آدرس و پورت نود لازم است' });
+    bkAudit(req, 'افزودن نود دستی', nd.name + ' ' + nd.host + ':' + nd.port);
+    res.json({ ok: true, node: BkNodes.pub(nd) });
+  });
+  app.post(`/${panelPath}/api/nodes/:id/update`, bkSessionOnly, bkPerm('nodes'), bkSameOrigin, express.json({ limit: '4kb' }), (req, res) => {
+    const nd = BkNodes.update(req.params.id, req.body || {});
+    if (!nd) return res.status(404).json({ ok: false, error: 'نود پیدا نشد' });
+    bkAudit(req, 'ویرایش نود', nd.name);
+    res.json({ ok: true, node: BkNodes.pub(nd) });
+  });
+  app.post(`/${panelPath}/api/nodes/:id/delete`, bkSessionOnly, bkPerm('nodes'), bkSameOrigin, (req, res) => {
+    if (!BkNodes.remove(req.params.id)) return res.status(404).json({ ok: false, error: 'نود پیدا نشد' });
+    bkAudit(req, 'حذف نود', req.params.id);
+    res.json({ ok: true });
+  });
+  app.get(`/${panelPath}/api/settings`, bkSessionOnly, (req, res) => {
+    res.json({ ok: true, settings: BkPanel.settings(), hosts: BkPanel.hosts(),
+      protocolTypes: BK_PROTOCOL_TYPES, loc: BK_LOC });
+  });
+  app.post(`/${panelPath}/api/settings`, bkSessionOnly, bkOwnerOnly, bkSameOrigin, express.json({ limit: '32kb' }), (req, res) => {
+    const b = req.body || {};
+    const patch = {};
+    if (b.panelTitle !== undefined) patch.panelTitle = String(b.panelTitle).slice(0, 60) || 'Plasma';
+    if (b.profileTitle !== undefined) patch.profileTitle = String(b.profileTitle).slice(0, 80);
+    if (b.updateIntervalHours !== undefined) patch.updateIntervalHours = Math.min(720, Math.max(1, parseInt(b.updateIntervalHours, 10) || 24));
+    if (b.supportUrl !== undefined) patch.supportUrl = String(b.supportUrl).slice(0, 300);
+    if (b.remarkTemplate !== undefined) patch.remarkTemplate = String(b.remarkTemplate).slice(0, 200);
+    if (b.accent !== undefined) patch.accent = ['violet', 'blue', 'teal', 'rose', 'amber'].includes(b.accent) ? b.accent : 'violet';
+    if (b.usageInfoFirst !== undefined) patch.usageInfoFirst = !!b.usageInfoFirst;
+    if (b.protocols && typeof b.protocols === 'object') {
+      patch.protocols = {};
+      for (const t of BK_PROTOCOL_TYPES) if (b.protocols[t] === false) patch.protocols[t] = false;
+      // Apply to engine config too; some protocols need a restart to (re)appear.
+      const map = { 'VLESS-WS': 'vlessWs', 'VLESS-WS-TLS': 'vlessWsTls', 'VMess-WS': 'vmessWs', 'VMess-WS-TLS': 'vmessWsTls',
+        'Trojan-WS': 'trojanWs', 'Trojan-WS-TLS': 'trojanWsTls', 'VLESS-XHTTP': 'vlessXhttp', 'Shadowsocks-WS': 'ssWs' };
+      for (const [t, f] of Object.entries(map)) if (b.protocols[t] !== undefined) config.enable[f] = !!b.protocols[t];
+      if (bkHooks.reloadEngines) bkHooks.reloadEngines();
+    }
+    const settings = BkPanel.saveSettings(patch);
+    if (Array.isArray(b.hosts)) {
+      const clean = b.hosts.slice(0, 30).map(h => ({
+        id: String(h.id || ('h' + crypto.randomBytes(3).toString('hex'))).slice(0, 24),
+        name: String(h.name || 'Host').slice(0, 40), flag: String(h.flag || '').slice(0, 8),
+        address: String(h.address || '').slice(0, 120), port: parseInt(h.port, 10) || 0,
+        remark: String(h.remark || '').slice(0, 200), enabled: h.enabled !== false
+      })).filter(h => h.address);
+      BkPanel.saveHosts(clean);
+    }
+    bkAudit(req, 'ویرایش تنظیمات', Object.keys(patch).join(', '));
+    res.json({ ok: true, settings, hosts: BkPanel.hosts() });
+  });
+  app.get(`/${panelPath}/api/system`, bkSessionOnly, (req, res) => {
+    const mem = process.memoryUsage();
+    let disk = null;
+    try {
+      const st = fs.statfsSync(stateManager.paths.dataDir);
+      disk = { total: st.blocks * st.bsize, free: st.bavail * st.bsize };
+    } catch (_) {}
+    res.json({ ok: true, system: {
+      uptimeSec: Math.floor(process.uptime()), nodeVersion: process.version,
+      platform: process.platform + ' ' + process.arch,
+      rssBytes: mem.rss, heapBytes: mem.heapUsed,
+      totalMemBytes: os.totalmem(), freeMemBytes: os.freemem(),
+      cpus: os.cpus().length, loadAvg: os.loadavg().map(x => +x.toFixed(2)),
+      disk, dataDir: path.basename(stateManager.paths.dataDir),
+      publicPort: config.publicPort, role: (process.env.PLASMA_ROLE || 'main')
+    } });
+  });
+  app.get(`/${panelPath}/api/logs`, bkSessionOnly, bkOwnerOnly, (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ok: true, rows: Logger.ring.slice(-300) });
+  });
+  app.get(`/${panelPath}/api/backup`, bkSessionOnly, bkOwnerOnly, (req, res) => {
+    const readJson = (name) => { try { return JSON.parse(fs.readFileSync(path.join(stateManager.paths.dataDir, name), 'utf8')); } catch (_) { return null; } };
+    bkAudit(req, 'دانلود پشتیبان', '');
+    res.setHeader('Content-Disposition', 'attachment; filename="plasma-backup.json"');
+    res.json({ ok: true, app: 'plasma', version: 2, exportedAt: new Date().toISOString(),
+      panel: BkPanel.exportData(), users: readJson('users.json'), nodes: readJson('nodes.json'),
+      traffic: readJson('traffic.json') });
+  });
+  app.post(`/${panelPath}/api/backup/restore`, bkSessionOnly, bkOwnerOnly, bkSameOrigin, express.json({ limit: '8mb' }), (req, res) => {
+    const b = req.body || {};
+    if (b.app !== 'plasma') return res.status(400).json({ ok: false, error: 'فایل پشتیبان معتبر نیست' });
+    const writeJson = (name, obj) => {
+      if (!obj || typeof obj !== 'object') return;
+      const f = path.join(stateManager.paths.dataDir, name);
+      fs.writeFileSync(f + '.tmp', JSON.stringify(obj, null, 2), { encoding: 'utf8', mode: 0o600 });
+      fs.renameSync(f + '.tmp', f);
+    };
+    if (b.panel) BkPanel.importData(b.panel);
+    writeJson('users.json', b.users);
+    writeJson('nodes.json', b.nodes);
+    writeJson('traffic.json', b.traffic);
+    bkAudit(req, 'بازیابی پشتیبان', 'برای اعمال کامل، پنل را ری‌استارت کنید');
+    res.json({ ok: true, note: 'بازیابی انجام شد؛ برای اعمال کامل اشتراک‌ها و نودها، سرویس را یک بار ری‌استارت کنید.' });
+  });
+
   app.get(`/${panelPath}/api/users`, bkSessionOnly, (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    res.json({ ok: true, users: BkUsers.list().map(u => BkUsers.publicView(u)) });
+    res.json({ ok: true, users: BkUsers.list().map(u => bkUserView(u)) });
   });
   app.get(`/${panelPath}/api/overview`, bkSessionOnly, (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const us = BkUsers.list();
     const now = Date.now();
     let traf = { today: 0, month: 0 }; try { const sn = BkTraffic.snapshot(); traf = { today: (sn.day && sn.day.total) || 0, month: (sn.month && sn.month.used) || 0 }; } catch (_) {}
+    const byAdmin = {};
+    for (const u of us) {
+      const k = u.createdBy || 'owner';
+      byAdmin[k] = byAdmin[k] || { adminId: k, count: 0, usedBytes: 0 };
+      byAdmin[k].count++; byAdmin[k].usedBytes += u.usedBytes || 0;
+    }
+    for (const k of Object.keys(byAdmin)) {
+      const a = BkPanel.byId(k);
+      byAdmin[k].username = a ? a.username : k;
+    }
+    const warnings = us.filter(u => u.enabled !== false && BkUsers.isAllowed(u) &&
+      ((u.expiresAt && u.expiresAt - now < 3 * 86400000) ||
+       (u.quotaBytes > 0 && (u.usedBytes || 0) / u.quotaBytes >= 0.8)))
+      .map(u => ({ id: u.id, name: u.name, expiresAt: u.expiresAt || 0,
+        pct: u.quotaBytes > 0 ? Math.round((u.usedBytes || 0) / u.quotaBytes * 100) : 0 }));
     res.json({ ok: true,
-      users: { total: us.length, active: us.filter(u => BkUsers.isAllowed(u)).length, usedBytes: us.reduce((a, u) => a + (u.usedBytes || 0), 0) },
-      nodes: BkNodes.list().map(n => ({ name: n.name, flag: n.flag, host: n.host, port: n.port, lastSeen: n.lastSeen || 0, fresh: now - (n.lastSeen || 0) < 180000 })),
+      users: { total: us.length, active: us.filter(u => BkUsers.isAllowed(u)).length,
+        online: us.filter(u => u.lastActiveAt && now - u.lastActiveAt < 180000).length,
+        usedBytes: us.reduce((a, u) => a + (u.usedBytes || 0), 0) },
+      byAdmin: Object.values(byAdmin), warnings,
+      nodes: BkNodes.list().map(n => BkNodes.pub(n)),
       local: { name: BK_LOC.name, flag: BK_LOC.flag }, traffic: traf, uptimeSec: Math.floor(process.uptime()) });
   });
   app.post(`/${panelPath}/api/users`, bkSessionOnly, bkSameOrigin, express.json({ limit: '4kb' }), (req, res) => {
@@ -4170,7 +4461,7 @@ function createHttpPanel(config, stateManager, engineStatusGetter, resolvedHostG
     const u = BkUsers.create({ name: b.name, quotaGB: parseFloat(b.quotaGB) || 0, days: parseFloat(b.days) || 0, createdBy: req.bkAdmin ? req.bkAdmin.id : 'owner', note: b.note, resetStrategy: b.resetStrategy });
     bkAudit(req, 'ساخت اشتراک', u.name);
     if (bkHooks.reloadEngines) bkHooks.reloadEngines();
-    res.json({ ok: true, user: BkUsers.publicView(u) });
+    res.json({ ok: true, user: bkUserView(u) });
   });
   app.post(`/${panelPath}/api/users/:id/update`, bkSessionOnly, bkSameOrigin, express.json({ limit: '4kb' }), (req, res) => {
     const b = req.body || {};
@@ -4180,12 +4471,14 @@ function createHttpPanel(config, stateManager, engineStatusGetter, resolvedHostG
     if (b.addDays !== undefined) patch.addDays = parseFloat(b.addDays) || 0;
     if (b.days !== undefined) patch.days = parseFloat(b.days) || 0;
     if (b.enabled !== undefined) patch.enabled = !!b.enabled;
+    if (b.note !== undefined) patch.note = b.note;
+    if (b.resetStrategy !== undefined) patch.resetStrategy = b.resetStrategy;
     if (b.resetUsage) patch.resetUsage = true;
     const u = BkUsers.update(req.params.id, patch);
     if (!u) { res.status(404).json({ ok: false, error: 'user not found' }); return; }
     bkAudit(req, 'ویرایش اشتراک', u.name);
     if (bkHooks.reloadEngines) bkHooks.reloadEngines();
-    res.json({ ok: true, user: BkUsers.publicView(u) });
+    res.json({ ok: true, user: bkUserView(u) });
   });
     const bkUserAction = (req, res, makePatch) => {
     const cur = BkUsers.list().find(x => x.id === req.params.id);
@@ -4193,7 +4486,7 @@ function createHttpPanel(config, stateManager, engineStatusGetter, resolvedHostG
     const u = BkUsers.update(req.params.id, makePatch(cur));
     bkAudit(req, 'عملیات اشتراک', u.name + ' — ' + req.path.split('/').pop());
     if (bkHooks.reloadEngines) bkHooks.reloadEngines();
-    res.json({ ok: true, user: BkUsers.publicView(u) });
+    res.json({ ok: true, user: bkUserView(u) });
   };
   app.post(`/${panelPath}/api/users/:id/extend`, bkSessionOnly, bkSameOrigin, express.json({ limit: '4kb' }), (req, res) => {
     const days = parseFloat((req.body || {}).days) || 0;
@@ -4382,7 +4675,7 @@ const BkTraffic = (() => {
   const live = { up: 0, down: 0 }; let samples = [];
   const active = {};
   const warned = {};
-  const fresh = () => ({ v: 1, since: new Date().toISOString(), allTime: {}, day: { key: utcDay(), per: {} }, month: { key: utcMonth(), per: {}, baseBytes: 0 } });
+  const fresh = () => ({ v: 1, since: new Date().toISOString(), allTime: {}, day: { key: utcDay(), per: {} }, month: { key: utcMonth(), per: {}, baseBytes: 0 }, history: { days: {}, months: {} } });
   const norm = (label) => (KEYS.includes(label) ? label : 'Other');
   const bump = (bucket, k, up, down) => { const e = bucket[k] || (bucket[k] = { up: 0, down: 0 }); e.up += up; e.down += down; };
   const sum = (per) => { let up = 0; let down = 0; for (const k of Object.keys(per || {})) { up += per[k].up || 0; down += per[k].down || 0; } return { up, down, total: up + down }; };
@@ -4390,8 +4683,20 @@ const BkTraffic = (() => {
   function roll() {
     if (!st) return;
     const d = utcDay(); const m = utcMonth();
-    if (st.day.key !== d) { st.day = { key: d, per: {} }; dirty = true; }
-    if (st.month.key !== m) { st.month = { key: m, per: {}, baseBytes: 0 }; dirty = true; for (const k of Object.keys(warned)) delete warned[k]; }
+    st.history = st.history || { days: {}, months: {} };
+    st.history.days = st.history.days || {}; st.history.months = st.history.months || {};
+    if (st.day.key !== d) {
+      st.history.days[st.day.key] = sum(st.day.per).total;
+      const dk = Object.keys(st.history.days).sort();
+      while (dk.length > 62) delete st.history.days[dk.shift()];
+      st.day = { key: d, per: {} }; dirty = true;
+    }
+    if (st.month.key !== m) {
+      st.history.months[st.month.key] = sum(st.month.per).total + (st.month.baseBytes || 0);
+      const mk = Object.keys(st.history.months).sort();
+      while (mk.length > 14) delete st.history.months[mk.shift()];
+      st.month = { key: m, per: {}, baseBytes: 0 }; dirty = true; for (const k of Object.keys(warned)) delete warned[k];
+    }
   }
   function save() {
     if (!file || !st) return;
@@ -4461,6 +4766,12 @@ const BkTraffic = (() => {
         day: { key: st.day.key, per: st.day.per, ...sum(st.day.per) },
         month: { key: st.month.key, per: st.month.per, ...month, baseBytes: base, used, resetsAt: next.toISOString() },
         allTime: { per: st.allTime, ...sum(st.allTime) },
+        history: (() => {
+          const h = st.history || { days: {}, months: {} };
+          const days = Object.assign({}, h.days); days[st.day.key] = sum(st.day.per).total;
+          const months = Object.assign({}, h.months); months[st.month.key] = used;
+          return { days, months };
+        })(),
         live: { upBps, downBps }, active: { ...active },
         limit: lim ? { bytes: lim, used, remaining: Math.max(0, lim - used), pct: used / lim * 100, level: used >= lim ? 'over' : (used >= lim * 0.8 ? 'warn' : 'ok') } : null
       };
@@ -4934,6 +5245,11 @@ const BkNodes = (() => {
       fs.renameSync(tmp, file);
     } catch (err) { Logger.warn('BkNodes: could not save nodes.json: ' + err.message); }
   }
+  const pub = (n) => ({ id: n.id, name: n.name, flag: n.flag || '', host: n.host, port: n.port,
+    lastSeen: n.lastSeen || 0, fresh: Date.now() - (n.lastSeen || 0) < 180000,
+    enabled: n.enabled !== false, manual: !!n.manual, trafficBytes: n.trafficBytes || 0,
+    monthBytes: n.monthKey === new Date().toISOString().slice(0, 7) ? (n.monthBytes || 0) : 0,
+    note: n.note || '' });
   return {
     init(dataDir) {
       file = path.join(dataDir, 'nodes.json');
@@ -4945,17 +5261,63 @@ const BkNodes = (() => {
     },
     register(n) {
       if (!n || !n.id || !n.host || !n.port) return null;
-      const rec = { id: n.id, name: n.name || 'Node', flag: n.flag || '', host: n.host, port: n.port, lastSeen: Date.now() };
-      const i = data.nodes.findIndex(x => x.id === rec.id);
-      if (i >= 0) data.nodes[i] = rec; else data.nodes.push(rec);
+      const i = data.nodes.findIndex(x => x.id === n.id);
+      if (i >= 0) {
+        const cur = data.nodes[i];
+        cur.lastSeen = Date.now();
+        if (!cur.manual) { cur.name = n.name || cur.name; cur.flag = n.flag || cur.flag; cur.host = n.host; cur.port = n.port; }
+        save();
+        return cur;
+      }
+      const rec = { id: n.id, name: n.name || 'Node', flag: n.flag || '', host: n.host, port: n.port,
+        lastSeen: Date.now(), enabled: true, manual: false, trafficBytes: 0, monthBytes: 0, monthKey: '', note: '' };
+      data.nodes.push(rec);
       save();
       return rec;
     },
+    addManual(n) {
+      const rec = { id: 'm' + crypto.randomBytes(4).toString('hex'), name: String(n.name || 'Node').slice(0, 40),
+        flag: String(n.flag || '').slice(0, 8), host: String(n.host || '').slice(0, 120),
+        port: parseInt(n.port, 10) || 0, lastSeen: 0, enabled: true, manual: true,
+        trafficBytes: 0, monthBytes: 0, monthKey: '', note: String(n.note || '').slice(0, 200) };
+      if (!rec.host || !rec.port) return null;
+      data.nodes.push(rec); save();
+      return rec;
+    },
+    update(id, patch) {
+      const n = data.nodes.find(x => x.id === id);
+      if (!n) return null;
+      if (patch.name !== undefined) n.name = String(patch.name).slice(0, 40) || n.name;
+      if (patch.flag !== undefined) n.flag = String(patch.flag).slice(0, 8);
+      if (patch.host !== undefined) n.host = String(patch.host).slice(0, 120) || n.host;
+      if (patch.port !== undefined) n.port = parseInt(patch.port, 10) || n.port;
+      if (patch.enabled !== undefined) n.enabled = !!patch.enabled;
+      if (patch.note !== undefined) n.note = String(patch.note || '').slice(0, 200);
+      n.manual = true;
+      save();
+      return n;
+    },
+    remove(id) {
+      const i = data.nodes.findIndex(x => x.id === id);
+      if (i < 0) return false;
+      data.nodes.splice(i, 1); save();
+      return true;
+    },
+    addTraffic(id, bytes) {
+      const n = data.nodes.find(x => x.id === id);
+      if (!n || !bytes) return;
+      const mk = new Date().toISOString().slice(0, 7);
+      if (n.monthKey !== mk) { n.monthKey = mk; n.monthBytes = 0; }
+      n.trafficBytes = (n.trafficBytes || 0) + bytes;
+      n.monthBytes = (n.monthBytes || 0) + bytes;
+      n.lastSeen = Date.now();
+      save();
+    },
+    pub,
     list: () => data.nodes.slice(),
-    fresh: () => data.nodes.filter(n => Date.now() - (n.lastSeen || 0) < 180000)
+    fresh: () => data.nodes.filter(n => n.enabled !== false && (n.manual || Date.now() - (n.lastSeen || 0) < 180000))
   };
 })();
-
 
 // ===== BkPanel: multi-admin accounts, audit log, templates, settings, extra hosts =====
 // Stored in panel-data.json inside bk-data. Backward compatible: the legacy
@@ -5454,17 +5816,37 @@ label{font-size:12px;color:#93a0b8;display:block;margin-bottom:5px}
 <div class="stat"><div class="ic i6">🗓️</div><div><div class="n" id="sumMonth">—</div><div class="t">ترافیک این ماه</div></div></div>
 </div>
 <div class="card"><h3>نودها</h3><div id="nodesRow"><span class="mut">در حال بارگذاری…</span></div></div>
-<div class="card"><h3>✨ اشتراک جدید</h3><div class="grid">
-<div><label>نام کاربر</label><input id="n"></div>
+<div class="card"><h3>✨ اشتراک جدید</h3>
+<div id="tplRow" style="margin-bottom:12px"></div>
+<div class="grid">
+<div><label>نام کاربر</label><div style="display:flex;gap:6px"><input id="n"><button class="soft" title="نام تصادفی" onclick="randomName()">🎲</button></div></div>
 <div><label>حجم (GB) — ۰ یعنی نامحدود</label><input id="g" type="number" min="0" step="any" value="10"></div>
 <div><label>مدت (روز) — ۰ یعنی بدون انقضا</label><input id="d" type="number" min="0" step="any" value="30"></div>
-</div><p><button class="big" onclick="createUser()">ساخت اشتراک</button></p>
+<div><label>ریست مصرف</label><select id="rs"><option value="none">بدون ریست خودکار</option><option value="monthly">ماهانه (اول هر ماه)</option></select></div>
+<div><label>یادداشت (اختیاری)</label><input id="note" placeholder="مثلاً شماره تماس یا توضیح"></div>
+</div><p><button class="big" onclick="createUser()">ساخت اشتراک</button>
+<button class="soft big" onclick="bulkCreate()">ساخت گروهی</button></p>
 <div id="createResult"><div class="mut" style="margin-bottom:7px">✅ اشتراک ساخته شد — لینک‌ها:</div><div id="createLinks"></div></div>
 </div>
 <div class="card">
-<div class="toolbar"><div class="search"><input id="q" placeholder="🔍 جستجو بر اساس نام یا تگ…"></div><div class="filter"><select id="f"><option value="all">همه وضعیت‌ها</option><option value="active">فقط فعال</option><option value="blocked">مسدود / منقضی / تمام‌شده</option><option value="disabled">غیرفعال</option></select></div><button class="soft" onclick="exportAll()">📋 خروجی همه لینک‌ها</button></div>
+<div id="warnBox"></div>
+<div class="toolbar"><div class="search"><input id="q" placeholder="🔍 جستجو بر اساس نام، تگ یا یادداشت…"></div>
+<div class="filter"><select id="f"><option value="all">همه وضعیت‌ها</option><option value="active">فقط فعال</option><option value="online">آنلاین‌ها</option><option value="blocked">مسدود / منقضی / تمام‌شده</option><option value="disabled">غیرفعال</option></select></div>
+<div class="filter"><select id="sort"><option value="new">مرتب‌سازی: جدیدترین</option><option value="expiry">نزدیک‌ترین انقضا</option><option value="usage">بیشترین مصرف</option><option value="name">نام</option></select></div>
+<button class="soft" onclick="exportAll()">📋 خروجی همه لینک‌ها</button>
+<button class="soft" onclick="exportJson()">⬇️ خروجی فایل</button>
+<button class="soft" onclick="document.getElementById('impFile').click()">⬆️ ورود فایل</button>
+<input type="file" id="impFile" accept=".json,application/json" style="display:none" onchange="importJson(this)"></div>
+<div id="bulkBar" style="display:none;margin-bottom:12px;padding:10px 12px;border:1px solid rgba(150,140,255,.3);border-radius:14px;background:rgba(124,92,255,.08)">
+<b id="bulkCnt"></b>
+<button onclick="bulkAct('enable')">فعال</button><button class="soft" onclick="bulkAct('disable')">غیرفعال</button>
+<button class="soft" onclick="bulkAct('reset')">ریست مصرف</button>
+<button class="soft" onclick="bulkExtend()">تمدید</button>
+<button class="soft" onclick="bulkVolume()">افزودن حجم</button>
+<button class="red" onclick="bulkAct('delete')">حذف</button>
+<button class="soft" onclick="clearSel()">لغو انتخاب</button></div>
 <div class="mut" id="cnt" style="margin-bottom:8px"></div>
-<table><thead><tr><th>نام</th><th>مصرف</th><th>انقضا</th><th>وضعیت</th><th>لینک‌ها</th><th>عملیات</th></tr></thead><tbody id="rows"></tbody></table>
+<table><thead><tr><th style="width:34px"><input type="checkbox" id="selAll" onchange="toggleAll(this.checked)" style="width:auto"></th><th>نام</th><th>مصرف</th><th>انقضا</th><th>وضعیت</th><th>لینک‌ها</th><th>عملیات</th></tr></thead><tbody id="rows"></tbody></table>
 </div>
 <div id="toast">کپی شد!</div>
 <div id="qrM"><div class="box"><div class="t" id="qrT"></div><img id="qrI" width="230" height="230" alt="QR"><div style="margin-top:14px"><button class="soft" onclick="closeQr()">بستن</button></div></div></div>
@@ -5485,11 +5867,20 @@ label{font-size:12px;color:#93a0b8;display:block;margin-bottom:5px}
 <div class="mut" id="setCur" style="margin-bottom:10px"></div>
 <label class="fld">حجم کل (GB) — ۰ یعنی نامحدود<input id="setGb" type="number" min="0" step="any" placeholder="خالی = بدون تغییر"></label>
 <label class="fld">مهلت از الان (روز) — ۰ یعنی بدون انقضا<input id="setDays" type="number" min="0" step="any" placeholder="خالی = بدون تغییر"></label>
+<label class="fld">ریست مصرف<select id="setRs" style="display:block;width:100%;margin-top:5px;background:#0a0f22;border:1px solid #2c3a63;border-radius:10px;color:#eef0ff;padding:8px 10px;font-family:inherit"><option value="none">بدون ریست خودکار</option><option value="monthly">ماهانه</option></select></label>
+<label class="fld">یادداشت<input id="setNote" type="text" placeholder="یادداشت اشتراک"></label>
 <div style="display:flex;gap:8px;margin-top:12px;flex-wrap:wrap">
 <button onclick="saveSettings()">ذخیره</button>
 <button class="soft" onclick="document.getElementById('setGb').value='0'">حجم نامحدود</button>
 <button class="soft" onclick="document.getElementById('setDays').value='0'">بدون انقضا</button>
 <button class="soft" onclick="closeSettings()">بستن</button>
+</div></div></div>
+<div id="cfgM" class="bkM"><div class="box wide">
+<div class="t" id="cfgT">کانفیگ‌ها</div>
+<div id="cfgList" class="mut">در حال بارگذاری…</div>
+<div style="display:flex;gap:8px;margin-top:12px;flex-wrap:wrap">
+<button onclick="copyAllCfgs()">کپی همه کانفیگ‌ها</button>
+<button class="soft" onclick="closeCfgs()">بستن</button>
 </div></div></div>
 <div id="repM" class="bkM"><div class="box wide">
 <div class="t" id="repT">گزارش فعالیت</div>
@@ -5523,24 +5914,91 @@ function fb(s, msg){ var ta=document.createElement('textarea'); ta.value=s; ta.s
 function openQr(text, title){ document.getElementById('qrT').textContent=title||'کد QR'; document.getElementById('qrI').src='https://api.qrserver.com/v1/create-qr-code/?size=230x230&data='+encodeURIComponent(text); document.getElementById('qrM').classList.add('open'); }
 function closeQr(){ document.getElementById('qrM').classList.remove('open'); }
 document.getElementById('qrM').addEventListener('click', function(e){ if(e.target===this) closeQr(); });
-function load(){ fetch(API,{headers:H()}).then(function(r){return r.json();}).then(function(j){ ALL=j.users||[]; renderStats(); render(); }); loadOverview(); }
+var TPLS=[], SEL={};
+function load(){ fetch(API,{headers:H()}).then(function(r){return r.json();}).then(function(j){ ALL=j.users||[]; renderStats(); render(); }); loadOverview(); loadTemplates(); }
+function loadTemplates(){ fetch(PREFIX+'/api/templates',{headers:H()}).then(function(r){return r.json();}).then(function(j){ TPLS=j.templates||[];
+  var row=document.getElementById('tplRow'); if(!row) return; row.innerHTML='';
+  if(TPLS.length){ var t=document.createElement('span'); t.className='mut'; t.textContent='قالب آماده: '; row.appendChild(t); }
+  TPLS.forEach(function(tp){ var b=btn(tp.name,function(){ useTemplate(tp); },'soft'); row.appendChild(b); });
+}).catch(function(){}); }
+function useTemplate(tp){ document.getElementById('g').value=tp.quotaGB; document.getElementById('d').value=tp.days;
+  if(!document.getElementById('n').value) randomName();
+  toast('قالب «'+tp.name+'» اعمال شد؛ اسم را چک کن و ساخت را بزن'); }
+function randomName(){ var words=['پلاسما','ستاره','موج','نسیم','آفتاب','مهتاب','دریا','کوه','ابر','باد'];
+  document.getElementById('n').value=words[Math.floor(Math.random()*words.length)]+'-'+Math.random().toString(16).slice(2,6); }
+function bulkCreate(){ var count=parseInt(prompt('چند اشتراک ساخته شود؟','10'),10); if(!count) return;
+  var prefix=prompt('پیشوند نام‌ها:','کاربر')||'کاربر';
+  fetch(API+'/bulk-create',{method:'POST',headers:H(),body:JSON.stringify({count:count,prefix:prefix,quotaGB:parseFloat(document.getElementById('g').value)||0,days:parseFloat(document.getElementById('d').value)||0,resetStrategy:document.getElementById('rs').value})})
+  .then(function(r){return r.json();}).then(function(j){ toast((j.users?j.users.length:0)+' اشتراک ساخته شد'); load(); }); }
+function exportJson(){ fetch(API+'/export',{headers:H()}).then(function(r){return r.json();}).then(function(j){
+  var blob=new Blob([JSON.stringify(j,null,2)],{type:'application/json'}); var a=document.createElement('a');
+  a.href=URL.createObjectURL(blob); a.download='plasma-subscriptions.json'; a.click(); }); }
+function importJson(inp){ var f=inp.files&&inp.files[0]; if(!f) return; var rd=new FileReader();
+  rd.onload=function(){ try{ var j=JSON.parse(rd.result);
+    fetch(API+'/import',{method:'POST',headers:H(),body:JSON.stringify(j)}).then(function(r){return r.json();})
+    .then(function(x){ toast((x.made||0)+' اشتراک وارد شد'); load(); });
+  }catch(e){ toast('فایل نامعتبر است'); } };
+  rd.readAsText(f); inp.value=''; }
+function selCount(){ return Object.keys(SEL).filter(function(k){return SEL[k];}).length; }
+function renderBulk(){ var n=selCount(); var bar=document.getElementById('bulkBar');
+  bar.style.display=n?'block':'none'; document.getElementById('bulkCnt').textContent=n+' اشتراک انتخاب شده: '; }
+function clearSel(){ SEL={}; render(); }
+function toggleAll(on){ ALL.forEach(function(u){ SEL[u.id]=!!on; }); render(); }
+function bulkAct(action){ var ids=Object.keys(SEL).filter(function(k){return SEL[k];});
+  if(action==='delete' && !confirm(ids.length+' اشتراک حذف شود؟')) return;
+  fetch(API+'/bulk',{method:'POST',headers:H(),body:JSON.stringify({ids:ids,action:action})})
+  .then(function(r){return r.json();}).then(function(j){ toast('انجام شد: '+(j.done||0)); SEL={}; load(); }); }
+function bulkExtend(){ var v=prompt('چند روز به همه اضافه شود؟','30'); if(!v) return;
+  var ids=Object.keys(SEL).filter(function(k){return SEL[k];});
+  fetch(API+'/bulk',{method:'POST',headers:H(),body:JSON.stringify({ids:ids,action:'extend',days:parseFloat(v)||0})}).then(function(){ toast('تمدید شد'); load(); }); }
+function bulkVolume(){ var v=prompt('چند GB به همه اضافه شود؟','10'); if(!v) return;
+  var ids=Object.keys(SEL).filter(function(k){return SEL[k];});
+  fetch(API+'/bulk',{method:'POST',headers:H(),body:JSON.stringify({ids:ids,action:'add-volume',gb:parseFloat(v)||0})}).then(function(){ toast('حجم اضافه شد'); load(); }); }
+var CFGS=[];
+function openCfgs(u){ document.getElementById('cfgT').textContent='کانفیگ‌های «'+u.name+'»';
+  document.getElementById('cfgList').textContent='در حال بارگذاری…';
+  document.getElementById('cfgM').classList.add('open');
+  fetch(API+'/'+u.id+'/configs',{headers:H()}).then(function(r){return r.json();}).then(function(j){ CFGS=j.configs||[];
+    document.getElementById('cfgList').innerHTML=CFGS.map(function(c,i){
+      return '<div class="repRow"><span class="h" style="direction:rtl;text-align:right;font-family:inherit">'+esc(c.name)+'</span>'+
+      '<span class="mut">'+esc(c.type)+'</span><button class="soft" onclick="copyText(CFGS['+i+'].uri)">کپی</button></div>'; }).join('')||'کانفیگی نیست';
+  }); }
+function closeCfgs(){ document.getElementById('cfgM').classList.remove('open'); }
+function copyAllCfgs(){ copyText(CFGS.map(function(c){ return c.uri; }).join('\\n'), 'همه کانفیگ‌ها کپی شد ('+CFGS.length+')'); }
 function renderStats(){ var act=0, used=0; ALL.forEach(function(u){ if(u.allowed) act++; used+=u.usedBytes||0; }); document.getElementById('sumTotal').textContent=ALL.length; document.getElementById('sumActive').textContent=act; document.getElementById('sumBlocked').textContent=ALL.length-act; document.getElementById('sumUsed').textContent=fmtBytes(used); }
 function loadOverview(){ fetch(OVERVIEW,{headers:H()}).then(function(r){return r.json();}).then(function(j){ if(j.traffic){ document.getElementById('sumToday').textContent=fmtBytes(j.traffic.today); document.getElementById('sumMonth').textContent=fmtBytes(j.traffic.month); } var row=document.getElementById('nodesRow'); row.innerHTML=''; var loc=(j.local||{}); var lc=document.createElement('span'); lc.className='nodechip'; lc.innerHTML='<span class="dot"></span>'+esc((loc.name||'Local')+' '+(loc.flag||''))+' — این سرور'; row.appendChild(lc); (j.nodes||[]).forEach(function(n){ var c=document.createElement('span'); c.className='nodechip'; c.innerHTML='<span class="dot'+(n.fresh?'':' off')+'"></span>'+esc((n.name||'Node')+' '+(n.flag||''))+'<span class="mut">'+(n.fresh?'آنلاین':'آفلاین — '+fmtAgo(n.lastSeen))+'</span>'; row.appendChild(c); }); if(!(j.nodes||[]).length){ var m=document.createElement('span'); m.className='mut'; m.textContent=' نود راه‌دوری ثبت نشده'; row.appendChild(m); } }).catch(function(){}); }
 function statusOf(u){ if(!u.enabled) return 'disabled'; if(!u.allowed) return 'blocked'; return 'active'; }
-function render(){ var q=(document.getElementById('q').value||'').toLowerCase(); var f=document.getElementById('f').value; var tb=document.getElementById('rows'); tb.innerHTML=''; var users=ALL.filter(function(u){ var okQ=!q || (u.name||'').toLowerCase().indexOf(q)>=0 || (u.tag||'').toLowerCase().indexOf(q)>=0; var okF=f==='all' || statusOf(u)===f; return okQ && okF; }); document.getElementById('cnt').textContent='نمایش '+users.length+' از '+ALL.length+' اشتراک'; if(!users.length){ tb.innerHTML='<tr><td colspan="6">موردی پیدا نشد</td></tr>'; return; } users.forEach(function(u){
+function render(){ var q=(document.getElementById('q').value||'').toLowerCase(); var f=document.getElementById('f').value; var tb=document.getElementById('rows'); tb.innerHTML=''; var users=ALL.filter(function(u){ var okQ=!q || (u.name||'').toLowerCase().indexOf(q)>=0 || (u.tag||'').toLowerCase().indexOf(q)>=0 || (u.note||'').toLowerCase().indexOf(q)>=0; var okF=f==='all' || (f==='online' ? u.online : statusOf(u)===f); return okF && okQ; });
+ var sort=document.getElementById('sort').value;
+ users.sort(function(a,b){ if(sort==='expiry') return (a.expiresAt||Infinity)-(b.expiresAt||Infinity);
+   if(sort==='usage') return (b.usedBytes||0)-(a.usedBytes||0);
+   if(sort==='name') return String(a.name).localeCompare(String(b.name),'fa');
+   return (b.createdAt||0)-(a.createdAt||0); });
+ renderBulk();
+ var warns=ALL.filter(function(u){ return u.enabled && u.allowed && ((u.expiresAt && u.expiresAt-Date.now()<3*86400000) || (u.quotaBytes>0 && (u.usedBytes||0)/u.quotaBytes>=0.8)); });
+ document.getElementById('warnBox').innerHTML = warns.length ?
+   '<div style="margin-bottom:12px;padding:11px 14px;border:1px solid rgba(245,177,76,.4);border-radius:14px;background:rgba(245,177,76,.08);font-size:13px">⚠️ '+
+   warns.length+' اشتراک نزدیک اتمام است: '+warns.map(function(u){return esc(u.name);}).join('، ')+'</div>' : ''; document.getElementById('cnt').textContent='نمایش '+users.length+' از '+ALL.length+' اشتراک'; if(!users.length){ tb.innerHTML='<tr><td colspan="7">موردی پیدا نشد</td></tr>'; return; } users.forEach(function(u){
  var tr=document.createElement('tr');
  var pct = u.quotaBytes ? Math.min(100, Math.round(100*(u.usedBytes||0)/u.quotaBytes)) : 0;
  var expired = u.expiresAt && Date.now()>=u.expiresAt;
  var status = !u.enabled ? '<span class="badge off">غیرفعال</span>' : (u.allowed ? '<span class="badge ok">فعال</span>' : '<span class="badge end">'+(expired?'منقضی':'تمام‌شده')+'</span>');
  var sub = location.origin + u.sub;
- tr.innerHTML = '<td></td><td></td><td></td><td></td><td class="links"></td><td></td>';
- tr.children[0].innerHTML = '<b>'+esc(u.name)+'</b><div class="mut">'+esc(u.tag)+'</div>' + (u.lastActiveAt ? '<div class="mut">آخرین فعالیت: '+fmtAgo(u.lastActiveAt)+'</div>' : '');
- tr.children[1].innerHTML = (u.quotaBytes ? '<div class="bar"><i class="'+(pct>=80?'hot':'')+'" style="width:'+pct+'%"></i></div><div class="mut">'+fmtBytes(u.usedBytes)+' از '+fmtBytes(u.quotaBytes)+' ('+pct+'٪)</div>' : '<div>'+fmtBytes(u.usedBytes)+' مصرف</div><div class="mut">حجم نامحدود</div>');
- tr.children[2].innerHTML = fmtDate(u.expiresAt)+'<div class="mut">'+daysLeft(u.expiresAt)+'</div>';
- tr.children[3].innerHTML = status;
- var L=tr.children[4];
+ tr.innerHTML = '<td></td><td></td><td></td><td></td><td></td><td class="links"></td><td></td>';
+ var cb=document.createElement('input'); cb.type='checkbox'; cb.style.width='auto'; cb.checked=!!SEL[u.id];
+ cb.onchange=function(){ SEL[u.id]=cb.checked; renderBulk(); };
+ tr.children[0].appendChild(cb);
+ tr.children[1].innerHTML = '<b>'+esc(u.name)+'</b>'+(u.online?' <span class="badge ok">آنلاین</span>':'')+
+   '<div class="mut">'+esc(u.tag)+(u.createdByName?' — ساخته‌ی '+esc(u.createdByName):'')+'</div>' +
+   (u.note?'<div class="mut">📝 '+esc(u.note)+'</div>':'') +
+   (u.resetStrategy==='monthly'?'<div class="mut">🔄 ریست ماهانه</div>':'') +
+   (u.lastActiveAt ? '<div class="mut">آخرین فعالیت: '+fmtAgo(u.lastActiveAt)+'</div>' : '');
+ tr.children[2].innerHTML = (u.quotaBytes ? '<div class="bar"><i class="'+(pct>=80?'hot':'')+'" style="width:'+pct+'%"></i></div><div class="mut">'+fmtBytes(u.usedBytes)+' از '+fmtBytes(u.quotaBytes)+' ('+pct+'٪)</div>' : '<div>'+fmtBytes(u.usedBytes)+' مصرف</div><div class="mut">حجم نامحدود</div>');
+ tr.children[3].innerHTML = fmtDate(u.expiresAt)+'<div class="mut">'+daysLeft(u.expiresAt)+'</div>';
+ tr.children[4].innerHTML = status;
+ var L=tr.children[5];
  L.appendChild(mkLink('اشتراک', sub)); L.appendChild(mkLink('صفحه', sub+'/page')); L.appendChild(mkLink('Clash', sub+'/clash')); L.appendChild(mkLink('Sing-box', sub+'/sb'));
- var c=tr.children[5];
+ var c=tr.children[6];
  c.appendChild(btn('کپی لینک', function(){ copyText(sub); }));
  c.appendChild(btn('QR', function(){ openQr(sub, 'اشتراک '+u.name); }, 'soft'));
  c.appendChild(btn('کپی Clash', function(){ copyText(sub+'/clash'); }, 'soft'));
@@ -5549,6 +6007,7 @@ function render(){ var q=(document.getElementById('q').value||'').toLowerCase();
  c.appendChild(btn('افزودن حجم', function(){ var v=prompt('چند GB اضافه شود؟','10'); if(v) post(u.id+'/add-volume',{gb:parseFloat(v)||0}); }, 'soft'));
  c.appendChild(btn('تنظیم', function(){ openSettings(u); }));
  c.appendChild(btn('گزارش فعالیت', function(){ openReport(u); }, 'soft'));
+ c.appendChild(btn('کانفیگ‌ها', function(){ openCfgs(u); }, 'soft'));
  c.appendChild(btn('ریست مصرف', function(){ if(confirm('مصرف این اشتراک صفر شود؟')) post(u.id+'/reset',{}); }, 'soft'));
  c.appendChild(btn(u.enabled?'غیرفعال':'فعال', function(){ post(u.id+'/toggle',{}); }, 'soft'));
  c.appendChild(btn('حذف', function(){ if(confirm('این اشتراک حذف شود؟')) post(u.id+'/delete',{}); }, 'red'));
@@ -5559,17 +6018,19 @@ function post(path, body){ fetch(API+'/'+path,{method:'POST',headers:H(),body:JS
 function exportAll(){ if(!ALL.length){ toast('اشتراکی نیست'); return; } var lines=ALL.map(function(u){ return u.name+': '+location.origin+u.sub; }); copyText(lines.join('\\n'), 'لینک همه اشتراک‌ها کپی شد ('+ALL.length+')'); }
 var SET_ID=null, REP_ID=null;
 function fmtDT(t){ return t ? new Date(t).toLocaleString('fa-IR') : '—'; }
-function openSettings(u){ SET_ID=u.id; document.getElementById('setT').textContent='تنظیم اشتراک «'+u.name+'»'; document.getElementById('setCur').textContent='حجم فعلی: '+(u.quotaBytes?fmtBytes(u.quotaBytes):'نامحدود')+' — انقضا: '+(u.expiresAt?fmtDate(u.expiresAt):'بدون انقضا'); document.getElementById('setGb').value=''; document.getElementById('setDays').value=''; document.getElementById('setM').classList.add('open'); }
+function openSettings(u){ SET_ID=u.id; document.getElementById('setT').textContent='تنظیم اشتراک «'+u.name+'»'; document.getElementById('setCur').textContent='حجم فعلی: '+(u.quotaBytes?fmtBytes(u.quotaBytes):'نامحدود')+' — انقضا: '+(u.expiresAt?fmtDate(u.expiresAt):'بدون انقضا'); document.getElementById('setGb').value=''; document.getElementById('setDays').value=''; document.getElementById('setRs').value=u.resetStrategy||'none'; document.getElementById('setNote').value=u.note||''; document.getElementById('setM').classList.add('open'); }
 function closeSettings(){ document.getElementById('setM').classList.remove('open'); }
-function saveSettings(){ var body={}; var g=document.getElementById('setGb').value; var d=document.getElementById('setDays').value; if(g!=='') body.quotaGB=parseFloat(g)||0; if(d!=='') body.days=parseFloat(d)||0; if(!Object.keys(body).length){ toast('چیزی وارد نشده'); return; } closeSettings(); post(SET_ID+'/update', body); toast('ذخیره شد'); }
+function saveSettings(){ var body={resetStrategy:document.getElementById('setRs').value,note:document.getElementById('setNote').value}; var g=document.getElementById('setGb').value; var d=document.getElementById('setDays').value; if(g!=='') body.quotaGB=parseFloat(g)||0; if(d!=='') body.days=parseFloat(d)||0; closeSettings(); post(SET_ID+'/update', body); toast('ذخیره شد'); }
 function openReport(u){ REP_ID=u.id; document.getElementById('repT').textContent='گزارش فعالیت «'+u.name+'»'; document.getElementById('repMeta').textContent='آخرین آنلاین شدن: '+(u.lastSeenAt?(fmtDT(u.lastSeenAt)+' ('+fmtAgo(u.lastSeenAt)+')'):'—')+' — آخرین فعالیت: '+(u.lastActiveAt?(fmtDT(u.lastActiveAt)+' ('+fmtAgo(u.lastActiveAt)+')'):'—'); document.getElementById('repQ').value=''; document.getElementById('repFrom').value=''; document.getElementById('repTo').value=''; document.getElementById('repM').classList.add('open'); loadReport(); }
 function closeReport(){ document.getElementById('repM').classList.remove('open'); }
 function loadReport(){ var q=document.getElementById('repQ').value||''; var f=document.getElementById('repFrom').value; var t=document.getElementById('repTo').value; var url=API+'/'+REP_ID+'/activity?limit=300'; if(q) url+='&q='+encodeURIComponent(q); if(f) url+='&from='+new Date(f).getTime(); if(t) url+='&to='+new Date(t).getTime(); document.getElementById('repList').innerHTML='<div class="mut">در حال بارگذاری…</div>'; fetch(url,{headers:H()}).then(function(r){return r.json();}).then(function(j){ var tops=(j.top||[]).map(function(x){ return '<span class="chip">'+esc(x.h)+' ×'+x.c+'</span>'; }).join(''); document.getElementById('repSum').innerHTML='<div class="mut">تعداد اتصال در این بازه: '+(j.total||0)+'</div>'+(tops?'<div style="margin-top:6px">پرتکرارترین‌ها: '+tops+'</div>':''); var L=document.getElementById('repList'); if(!(j.rows||[]).length){ L.innerHTML='<div class="mut">موردی نیست</div>'; return; } L.innerHTML=j.rows.map(function(e){ return '<div class="repRow"><span>'+fmtDT(e.t)+'</span><span class="h">'+esc(e.h)+(e.p?':'+e.p:'')+'</span><span class="mut">'+esc(e.n||'')+'</span></div>'; }).join(''); }).catch(function(){ document.getElementById('repList').innerHTML='<div class="mut">خطا در بارگذاری</div>'; }); }
 document.getElementById('setM').addEventListener('click', function(e){ if(e.target===this) closeSettings(); });
 document.getElementById('repM').addEventListener('click', function(e){ if(e.target===this) closeReport(); });
-function createUser(){ var name=document.getElementById('n').value; var g=parseFloat(document.getElementById('g').value)||0; var d=parseFloat(document.getElementById('d').value)||0; fetch(API,{method:'POST',headers:H(),body:JSON.stringify({name:name,quotaGB:g,days:d})}).then(function(r){return r.json();}).then(function(j){ document.getElementById('n').value=''; if(j && j.user){ var sub=location.origin+j.user.sub; var box=document.getElementById('createResult'); box.style.display='block'; var L=document.getElementById('createLinks'); L.innerHTML=''; L.appendChild(btn('کپی لینک اشتراک', function(){ copyText(sub); })); L.appendChild(btn('صفحه اشتراک', function(){ window.open(sub+'/page','_blank'); }, 'soft')); L.appendChild(btn('QR', function(){ openQr(sub, 'اشتراک '+j.user.name); }, 'soft')); var nm=document.createElement('span'); nm.className='mut'; nm.textContent=' «'+j.user.name+'» '; L.appendChild(nm); } load(); }); }
+function createUser(){ var name=document.getElementById('n').value; var g=parseFloat(document.getElementById('g').value)||0; var d=parseFloat(document.getElementById('d').value)||0; fetch(API,{method:'POST',headers:H(),body:JSON.stringify({name:name,quotaGB:g,days:d,note:document.getElementById('note').value,resetStrategy:document.getElementById('rs').value})}).then(function(r){return r.json();}).then(function(j){ document.getElementById('n').value=''; if(j && j.user){ var sub=location.origin+j.user.sub; var box=document.getElementById('createResult'); box.style.display='block'; var L=document.getElementById('createLinks'); L.innerHTML=''; L.appendChild(btn('کپی لینک اشتراک', function(){ copyText(sub); })); L.appendChild(btn('صفحه اشتراک', function(){ window.open(sub+'/page','_blank'); }, 'soft')); L.appendChild(btn('QR', function(){ openQr(sub, 'اشتراک '+j.user.name); }, 'soft')); var nm=document.createElement('span'); nm.className='mut'; nm.textContent=' «'+j.user.name+'» '; L.appendChild(nm); } load(); }); }
 document.getElementById('q').addEventListener('input', render);
 document.getElementById('f').addEventListener('change', render);
+document.getElementById('sort').addEventListener('change', render);
+document.getElementById('cfgM').addEventListener('click', function(e){ if(e.target===this) closeCfgs(); });
 load(); setInterval(load, 30000);
 </script></body></html>
 `;
@@ -6222,6 +6683,170 @@ addTab('audit','🧾 لاگ فعالیت',true,function(el){
   });
 });
 
+/* ===== قالب‌های اشتراک ===== */
+addTab('templates','🧩 قالب‌ها',false,function(el){
+  el.innerHTML='<div class="card"><h3>قالب‌های آماده ساخت اشتراک</h3><div id="tplList">در حال بارگذاری…</div>'+
+  '<div class="grid" style="margin-top:14px"><div><label>نام قالب</label><input id="tpName" placeholder="۲۰ گیگ — ۳۰ روز"></div>'+
+  '<div><label>حجم (GB)</label><input id="tpGb" type="number" min="0" step="any" value="20"></div>'+
+  '<div><label>مدت (روز)</label><input id="tpDays" type="number" min="0" step="any" value="30"></div></div>'+
+  '<p><button class="big" onclick="addTemplate()">افزودن قالب</button></p></div>';
+  loadTemplatesTab();
+});
+var TPL=[];
+function loadTemplatesTab(){ api('GET','/templates').then(function(j){ TPL=j.templates||[];
+  document.getElementById('tplList').innerHTML = TPL.length ?
+   '<table><thead><tr><th>نام</th><th>حجم</th><th>مدت</th><th>عملیات</th></tr></thead><tbody>'+
+   TPL.map(function(t,i){ return '<tr><td><b>'+esc(t.name)+'</b></td><td>'+(t.quotaGB?t.quotaGB+' GB':'نامحدود')+'</td><td>'+(t.days?t.days+' روز':'بدون انقضا')+'</td>'+
+   '<td><button class="red" onclick="delTemplate('+i+')">حذف</button></td></tr>'; }).join('')+'</tbody></table>'
+   : '<div class="mut">قالبی نیست.</div>';
+}); }
+function saveTemplatesTab(){ api('POST','/templates',{templates:TPL}).then(function(){ toast('قالب‌ها ذخیره شد'); loadTemplatesTab(); }); }
+function addTemplate(){ TPL.push({name:document.getElementById('tpName').value||'قالب',quotaGB:parseFloat(document.getElementById('tpGb').value)||0,days:parseFloat(document.getElementById('tpDays').value)||0}); saveTemplatesTab(); }
+function delTemplate(i){ TPL.splice(i,1); saveTemplatesTab(); }
+
+/* ===== نودها ===== */
+addTab('nodes','🌐 نودها',false,function(el){
+  el.innerHTML='<div class="card"><h3>نودهای متصل</h3><div id="nodeList">در حال بارگذاری…</div>'+
+  '<div class="mut" style="margin-top:10px;line-height:2">نودهای واقعی با متغیرهای PLASMA_ROLE=node و NODE_MAIN_URL و PLASMA_NODE_SECRET خودشان اینجا ثبت می‌شوند و ترافیکشان شمرده می‌شود. نود دستی برای وقتی است که سرور دیگری با همین اشتراک‌ها کار می‌کند و می‌خواهی کانفیگش در اشتراک بیاید.</div></div>'+
+  '<div class="card"><h3>➕ نود دستی</h3><div class="grid">'+
+  '<div><label>نام</label><input id="ndName" placeholder="Finland"></div>'+
+  '<div><label>پرچم</label><input id="ndFlag" placeholder="🇫🇮"></div>'+
+  '<div><label>آدرس</label><input id="ndHost" dir="ltr" placeholder="example.com"></div>'+
+  '<div><label>پورت</label><input id="ndPort" type="number" value="443"></div></div>'+
+  '<p><button class="big" onclick="addNode()">افزودن نود</button></p></div>';
+  loadNodesTab();
+});
+function loadNodesTab(){ api('GET','/nodes').then(function(j){
+  var rows=(j.nodes||[]).map(function(n){
+    return '<tr><td><b>'+esc(n.name)+' '+esc(n.flag)+'</b>'+(n.manual?' <span class="badge admin">دستی</span>':'')+
+    '<div class="mut" dir="ltr">'+esc(n.host)+':'+n.port+'</div></td>'+
+    '<td>'+(n.enabled===false?'<span class="badge off">غیرفعال</span>':(n.fresh||n.manual?'<span class="badge ok">آنلاین</span>':'<span class="badge off">آفلاین</span>'))+
+    '<div class="mut">آخرین تماس: '+fmtDT(n.lastSeen)+'</div></td>'+
+    '<td>'+fmtBytes(n.monthBytes)+'<div class="mut">این ماه — کل: '+fmtBytes(n.trafficBytes)+'</div></td>'+
+    '<td><button class="soft" onclick="editNode(\\''+n.id+'\\')">ویرایش</button>'+
+    '<button class="soft" onclick="toggleNode(\\''+n.id+'\\','+(n.enabled===false)+')">'+(n.enabled===false?'فعال':'غیرفعال')+'</button>'+
+    '<button class="red" onclick="deleteNode(\\''+n.id+'\\')">حذف</button></td></tr>';
+  }).join('');
+  document.getElementById('nodeList').innerHTML =
+   '<div style="margin-bottom:10px"><span class="badge ok">این سرور</span> <b>'+esc(j.local.name)+' '+esc(j.local.flag)+'</b></div>'+
+   (rows?'<table><thead><tr><th>نود</th><th>وضعیت</th><th>ترافیک</th><th>عملیات</th></tr></thead><tbody>'+rows+'</tbody></table>':'<div class="mut">نود راه‌دوری ثبت نشده.</div>');
+}); }
+function addNode(){ api('POST','/nodes',{name:document.getElementById('ndName').value,flag:document.getElementById('ndFlag').value,host:document.getElementById('ndHost').value,port:parseInt(document.getElementById('ndPort').value,10)||0}).then(function(){ toast('نود اضافه شد'); loadNodesTab(); }); }
+function editNode(id){ var name=prompt('نام نود:'); if(name===null) return; var host=prompt('آدرس نود:'); if(host===null) return;
+  var port=prompt('پورت نود:','443'); if(port===null) return; var flag=prompt('پرچم نود:','');
+  api('POST','/nodes/'+id+'/update',{name:name,host:host,port:parseInt(port,10)||0,flag:flag||''}).then(function(){ toast('ذخیره شد'); loadNodesTab(); }); }
+function toggleNode(id,en){ api('POST','/nodes/'+id+'/update',{enabled:en}).then(loadNodesTab); }
+function deleteNode(id){ if(confirm('این نود حذف شود؟')) api('POST','/nodes/'+id+'/delete',{}).then(function(){ toast('حذف شد'); loadNodesTab(); }); }
+
+/* ===== تنظیمات اشتراک، پروتکل‌ها و هاست‌ها (مالک) ===== */
+addTab('settings','⚙️ تنظیمات',true,function(el){
+  el.innerHTML='<div class="card"><h3>تنظیمات اشتراک و پنل</h3><div id="setForm">در حال بارگذاری…</div></div>'+
+  '<div class="card"><h3>پروتکل‌های فعال در اشتراک</h3><div class="mut" style="margin-bottom:10px">خاموش‌کردن هر پروتکل، کانفیگش را از همه‌ی اشتراک‌ها برمی‌دارد. بعضی پروتکل‌ها برای برگشتن نیاز به ری‌استارت سرویس دارند.</div><div id="protoForm"></div></div>'+
+  '<div class="card"><h3>هاست‌های اضافه و قالب اسم کانفیگ</h3>'+
+  '<div class="mut" style="line-height:2;margin-bottom:10px">متغیرهای قالب اسم: <span dir="ltr">{USERNAME} {DATA_USAGE} {DATA_LEFT} {DATA_LIMIT} {USAGE_PERCENTAGE} {DAYS_LEFT} {EXPIRE_DATE} {PROTOCOL} {LOCATION} {FLAG} {STATUS} {ADMIN_USERNAME}</span></div>'+
+  '<div id="hostList"></div>'+
+  '<div class="grid" style="margin-top:14px"><div><label>نام هاست</label><input id="hName" placeholder="CDN"></div>'+
+  '<div><label>پرچم</label><input id="hFlag" placeholder="🌐"></div>'+
+  '<div><label>آدرس</label><input id="hAddr" dir="ltr" placeholder="cdn.example.com"></div>'+
+  '<div><label>پورت</label><input id="hPort" type="number" value="443"></div>'+
+  '<div><label>قالب اسم (اختیاری)</label><input id="hRemark" dir="ltr" placeholder="{FLAG} {LOCATION} {PROTOCOL}"></div></div>'+
+  '<p><button onclick="addHost()">افزودن هاست</button></p></div>';
+  loadSettingsTab();
+});
+var SET=null, HOSTS=[], PTYPES=[];
+function loadSettingsTab(){ api('GET','/settings').then(function(j){ SET=j.settings; HOSTS=j.hosts||[]; PTYPES=j.protocolTypes||[];
+  document.getElementById('setForm').innerHTML='<div class="grid">'+
+  '<div><label>عنوان پنل</label><input id="sPanelTitle" value="'+esc(SET.panelTitle||'Plasma')+'"></div>'+
+  '<div><label>عنوان اشتراک در برنامه‌ها</label><input id="sProfileTitle" value="'+esc(SET.profileTitle||'')+'" placeholder="خالی = نام کاربر"></div>'+
+  '<div><label>بازه به‌روزرسانی اشتراک (ساعت)</label><input id="sInterval" type="number" min="1" value="'+(SET.updateIntervalHours||24)+'"></div>'+
+  '<div><label>لینک پشتیبانی</label><input id="sSupport" dir="ltr" value="'+esc(SET.supportUrl||'')+'" placeholder="https://t.me/..."></div>'+
+  '<div><label>قالب اسم همه کانفیگ‌ها (خالی = پیش‌فرض)</label><input id="sRemark" dir="ltr" value="'+esc(SET.remarkTemplate||'')+'" placeholder="{FLAG} {LOCATION} - {PROTOCOL}"></div>'+
+  '<div><label>رنگ پنل</label><select id="sAccent">'+
+  ['violet','blue','teal','rose','amber'].map(function(a){ return '<option value="'+a+'"'+(SET.accent===a?' selected':'')+'>'+({violet:'بنفش',blue:'آبی',teal:'سبزآبی',rose:'صورتی',amber:'کهربایی'})[a]+'</option>'; }).join('')+
+  '</select></div></div>'+
+  '<label class="chk" style="margin-top:12px"><input type="checkbox" id="sUsageFirst" '+(SET.usageInfoFirst!==false?'checked':'')+'> کانفیگ «مصرف» اول هر اشتراک بیاید</label>'+
+  '<p><button class="big" onclick="saveSettingsTab()">ذخیره تنظیمات</button></p>';
+  var protos=SET.protocols||{};
+  document.getElementById('protoForm').innerHTML='<div class="grid">'+PTYPES.map(function(t){
+    return '<label class="chk"><input type="checkbox" class="protoChk" value="'+esc(t)+'" '+(protos[t]!==false?'checked':'')+'> <span dir="ltr">'+esc(t)+'</span></label>';
+  }).join('')+'</div><p><button class="big" onclick="saveProtos()">ذخیره پروتکل‌ها</button></p>';
+  renderHosts();
+}); }
+function renderHosts(){
+  document.getElementById('hostList').innerHTML = HOSTS.length ?
+   '<table><thead><tr><th>هاست</th><th>آدرس</th><th>قالب اسم</th><th>عملیات</th></tr></thead><tbody>'+
+   HOSTS.map(function(h,i){ return '<tr><td><b>'+esc(h.name)+' '+esc(h.flag||'')+'</b> '+(h.enabled===false?'<span class="badge off">غیرفعال</span>':'<span class="badge ok">فعال</span>')+'</td>'+
+   '<td dir="ltr">'+esc(h.address)+':'+h.port+'</td><td dir="ltr">'+esc(h.remark||'—')+'</td>'+
+   '<td><button class="soft" onclick="toggleHost('+i+')">'+(h.enabled===false?'فعال':'غیرفعال')+'</button>'+
+   '<button class="red" onclick="delHost('+i+')">حذف</button></td></tr>'; }).join('')+'</tbody></table>'
+   : '<div class="mut">هاست اضافه‌ای نیست.</div>';
+}
+function saveHosts(){ api('POST','/settings',{hosts:HOSTS}).then(function(j){ HOSTS=j.hosts||HOSTS; toast('هاست‌ها ذخیره شد'); renderHosts(); }); }
+function addHost(){ HOSTS.push({name:document.getElementById('hName').value||'Host',flag:document.getElementById('hFlag').value,address:document.getElementById('hAddr').value,port:parseInt(document.getElementById('hPort').value,10)||443,remark:document.getElementById('hRemark').value,enabled:true}); saveHosts(); }
+function toggleHost(i){ HOSTS[i].enabled=HOSTS[i].enabled===false; saveHosts(); }
+function delHost(i){ HOSTS.splice(i,1); saveHosts(); }
+function saveSettingsTab(){ api('POST','/settings',{panelTitle:document.getElementById('sPanelTitle').value,profileTitle:document.getElementById('sProfileTitle').value,updateIntervalHours:parseInt(document.getElementById('sInterval').value,10)||24,supportUrl:document.getElementById('sSupport').value,remarkTemplate:document.getElementById('sRemark').value,accent:document.getElementById('sAccent').value,usageInfoFirst:document.getElementById('sUsageFirst').checked}).then(function(){ toast('تنظیمات ذخیره شد'); }); }
+function saveProtos(){ var p={}; document.querySelectorAll('.protoChk').forEach(function(c){ p[c.value]=c.checked; });
+  api('POST','/settings',{protocols:p}).then(function(){ toast('پروتکل‌ها ذخیره شد'); }); }
+
+/* ===== آمار، سیستم، لاگ، پشتیبان ===== */
+addTab('stats','📊 آمار و سیستم',false,function(el){
+  el.innerHTML='<div class="card"><h3>نمودار ترافیک روزانه</h3><div id="chartDays">در حال بارگذاری…</div></div>'+
+  '<div class="card"><h3>نمودار ترافیک ماهانه</h3><div id="chartMonths"></div></div>'+
+  '<div class="card"><h3>وضعیت سیستم</h3><div id="sysInfo">در حال بارگذاری…</div></div>'+
+  (isOwner() ? '<div class="card"><h3>پشتیبان‌گیری</h3><div class="mut" style="line-height:2">پشتیبان شامل ادمین‌ها، اشتراک‌ها، نودها، قالب‌ها، هاست‌ها و تنظیمات است. فایل پشتیبان را جای امن نگه دار؛ رمزها به‌صورت هش داخلش هستند.</div>'+
+  '<p><button class="big" onclick="downloadBackup()">دانلود پشتیبان</button> '+
+  '<button class="soft big" onclick="document.getElementById(\\'bkFile\\').click()">بازیابی از فایل</button>'+
+  '<input type="file" id="bkFile" accept=".json,application/json" style="display:none" onchange="restoreBackup(this)"></p></div>'+
+  '<div class="card"><h3>لاگ پنل</h3><pre class="log" id="panelLogs">در حال بارگذاری…</pre></div>' : '');
+  loadStatsTab();
+});
+function chartHtml(obj){
+  var keys=Object.keys(obj||{}).sort();
+  if(!keys.length) return '<div class="mut">داده‌ای نیست.</div>';
+  var max=Math.max.apply(null,keys.map(function(k){return obj[k]||0;}).concat([1]));
+  return keys.map(function(k){
+    var pct=Math.round((obj[k]||0)/max*100);
+    return '<div style="display:flex;align-items:center;gap:10px;margin:5px 0"><span class="mut" dir="ltr" style="flex:0 0 86px">'+esc(k)+'</span>'+
+    '<div class="bar" style="flex:1"><i style="width:'+pct+'%"></i></div>'+
+    '<span style="flex:0 0 92px;font-size:12px">'+fmtBytes(obj[k])+'</span></div>';
+  }).join('');
+}
+function loadStatsTab(){
+  fetch(API+'/traffic',{headers:H()}).then(function(r){return r.json();}).then(function(j){
+    var h=j.history||{days:{},months:{}};
+    document.getElementById('chartDays').innerHTML=chartHtml(h.days);
+    document.getElementById('chartMonths').innerHTML=chartHtml(h.months);
+  }).catch(function(){});
+  api('GET','/system').then(function(j){ var s=j.system;
+    document.getElementById('sysInfo').innerHTML='<div class="grid">'+
+    '<div><label>آپتایم</label><b>'+Math.floor(s.uptimeSec/3600)+' ساعت و '+Math.floor(s.uptimeSec%3600/60)+' دقیقه</b></div>'+
+    '<div><label>حافظه برنامه</label><b>'+fmtBytes(s.rssBytes)+'</b></div>'+
+    '<div><label>حافظه سرور</label><b>'+fmtBytes(s.totalMemBytes-s.freeMemBytes)+' از '+fmtBytes(s.totalMemBytes)+'</b></div>'+
+    '<div><label>پردازنده</label><b>'+s.cpus+' هسته — بار: '+s.loadAvg.join(' / ')+'</b></div>'+
+    (s.disk?'<div><label>دیسک</label><b>'+fmtBytes(s.disk.total-s.disk.free)+' از '+fmtBytes(s.disk.total)+'</b></div>':'')+
+    '<div><label>نسخه Node</label><b dir="ltr">'+esc(s.nodeVersion)+'</b></div>'+
+    '<div><label>پورت عمومی</label><b>'+s.publicPort+'</b></div>'+
+    '<div><label>نقش سرور</label><b>'+(s.role==='node'?'نود':'اصلی')+'</b></div></div>';
+  }).catch(function(){});
+  if(isOwner()) api('GET','/logs').then(function(j){
+    document.getElementById('panelLogs').textContent=(j.rows||[]).map(function(r){
+      return new Date(r.t).toLocaleTimeString('fa-IR')+' ['+r.level+'] '+r.msg;
+    }).join('\\n')||'لاگی نیست.';
+  }).catch(function(){});
+}
+function downloadBackup(){ fetch(API+'/backup',{headers:H()}).then(function(r){return r.json();}).then(function(j){
+  var blob=new Blob([JSON.stringify(j,null,2)],{type:'application/json'}); var a=document.createElement('a');
+  a.href=URL.createObjectURL(blob); a.download='plasma-backup.json'; a.click(); toast('پشتیبان دانلود شد'); }); }
+function restoreBackup(inp){ var f=inp.files&&inp.files[0]; if(!f) return;
+  if(!confirm('بازیابی پشتیبان، داده‌های فعلی را جایگزین می‌کند. ادامه می‌دهی؟')){ inp.value=''; return; }
+  var rd=new FileReader();
+  rd.onload=function(){ try{ var j=JSON.parse(rd.result);
+    api('POST','/backup/restore',j).then(function(x){ toast(x.note||'بازیابی انجام شد'); });
+  }catch(e){ toast('فایل نامعتبر است'); } };
+  rd.readAsText(f); inp.value=''; }
+
+
 api('GET','/me').then(function(j){
   ME=j.me; SETTINGS=j.settings||{};
   document.getElementById('meInfo').textContent = ME.username + (ME.role==='owner' ? ' (مالک)' : ' (ادمین)');
@@ -6587,7 +7212,7 @@ async function startGate(userConfig = {}) {
         const snap = {};
         for (const id of ids) snap[id] = pending[id];
         try {
-          await nodeCall('POST', '/api/node/usage', { deltas: snap, seen, acts });
+          await nodeCall('POST', '/api/node/usage', { deltas: snap, seen, acts, nodeId });
           for (const id of ids) { pending[id] -= snap[id]; if (pending[id] <= 0) delete pending[id]; }
           BkActivity.clearOutbox(acts.length);
         } catch (e) {
