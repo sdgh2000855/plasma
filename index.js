@@ -5727,8 +5727,8 @@ async function resolvePublicHost(config, savedHost) {
 // Only the admin's Telegram account can use it. Long-polling, no extra dependencies.
 function startPlasmaTelegramBot(opts) {
   const token = process.env.TELEGRAM_BOT_TOKEN || '';
-  const adminId = String(process.env.TELEGRAM_ADMIN_ID || '').trim();
-  if (!token || !adminId) return;
+  const adminIds = new Set(String(process.env.TELEGRAM_ADMIN_ID || '').split(',').map(x => x.trim()).filter(Boolean));
+  if (!token || !adminIds.size) return;
   if ((process.env.PLASMA_ROLE || '').toLowerCase() === 'node') return;
   const config = opts.config || {};
   const base = (process.env.BOT_PUBLIC_URL || '').replace(/\/+$/, '') ||
@@ -5831,7 +5831,7 @@ function startPlasmaTelegramBot(opts) {
     const chatId = msg.chat && msg.chat.id;
     const fromId = msg.from && String(msg.from.id);
     if (!chatId) return;
-    if (fromId !== adminId) { await send(chatId, '⛔️ این ربات خصوصیه.'); return; }
+    if (!adminIds.has(fromId)) { await send(chatId, '⛔️ این ربات خصوصیه.'); return; }
     const text = String(msg.text || '').trim();
     const flow = flows.get(chatId);
     if (text === '/start' || text === '/menu') { flows.delete(chatId); return send(chatId, 'سلام 👋 به پنل مدیریت Plasma خوش اومدی.'); }
@@ -5877,7 +5877,7 @@ function startPlasmaTelegramBot(opts) {
           offset = up.update_id + 1;
           try {
             if (up.callback_query) {
-              if (String(up.callback_query.from.id) === adminId) await handleCallback(up.callback_query);
+              if (adminIds.has(String(up.callback_query.from.id))) await handleCallback(up.callback_query);
             } else if (up.message) await handleMessage(up.message);
           } catch (e) { Logger.warn('Telegram bot update error: ' + e.message); }
         }
