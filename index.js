@@ -3557,22 +3557,28 @@ function createHttpPanel(config, stateManager, engineStatusGetter, resolvedHostG
   const BK_SESSION_DAYS = 30;
   const bkSetSession = (req, res, a, adminId) => {
     const exp = String(Date.now() + BK_SESSION_DAYS * 86400000);
-    const val = (adminId || 'owner') + '.' + exp + '.' + bkSign(a.secret, (adminId || 'owner') + '.' + exp);
+    const adm0 = BkPanel.byId(adminId || 'owner');
+    const epoch = String((adm0 && adm0.sessionEpoch) || 0);
+    const val = (adminId || 'owner') + '.' + exp + '.' + epoch + '.' + bkSign(a.secret, (adminId || 'owner') + '.' + exp + '.' + epoch);
     res.setHeader('Set-Cookie', 'bk_session=' + val + '; Path=/; HttpOnly; SameSite=Lax; Max-Age=' + (BK_SESSION_DAYS * 86400) + (bkIsHttps(req) ? '; Secure' : ''));
   };
   const bkSessionAdmin = (req) => {
     const a = bkLoadAuth();
     if (!a.secret) return null;
     const parts = String(bkCookies(req).bk_session || '').split('.');
-    let adminId = null; let exp = ''; let sig = '';
-    if (parts.length === 3) { adminId = parts[0]; exp = parts[1]; sig = parts[2]; }
+    let adminId = null; let exp = ''; let sig = ''; let epoch = null;
+    if (parts.length === 4) { adminId = parts[0]; exp = parts[1]; epoch = parts[2]; sig = parts[3]; }
+    else if (parts.length === 3) { adminId = parts[0]; exp = parts[1]; sig = parts[2]; }
     else if (parts.length === 2) { adminId = 'owner'; exp = parts[0]; sig = parts[1]; } // legacy cookie
     else return null;
     if (!exp || !sig || Number(exp) < Date.now()) return null;
-    const expect = parts.length === 3 ? bkSign(a.secret, adminId + '.' + exp) : bkSign(a.secret, exp);
+    const expect = parts.length === 4 ? bkSign(a.secret, adminId + '.' + exp + '.' + epoch)
+      : parts.length === 3 ? bkSign(a.secret, adminId + '.' + exp) : bkSign(a.secret, exp);
     if (!bkSafeEq(sig, expect)) return null;
     const adm = BkPanel.byId(adminId);
     if (!adm || adm.enabled === false || !adm.hash) return null;
+    if (epoch === null) { if ((adm.sessionEpoch || 0) > 0) return null; }
+    else if (Number(epoch) !== (adm.sessionEpoch || 0)) return null;
     return adm;
   };
   const bkApiAdmin = (req) => {
@@ -3590,7 +3596,7 @@ function createHttpPanel(config, stateManager, engineStatusGetter, resolvedHostG
   const bkBlocked = (ip) => { const r = bkFails.get(ip); return !!r && r.count >= 8 && Date.now() - r.first < 15 * 60000; };
   const bkFail = (ip) => { const r = bkFails.get(ip); if (!r || Date.now() - r.first > 15 * 60000) bkFails.set(ip, { count: 1, first: Date.now() }); else r.count++; };
   const bkEsc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-  const bkPage = (mode, msg, usernameVal) => {
+  const bkPage = (mode, msg, usernameVal, needTotp) => {
     const setup = mode === 'setup';
     const needKey = setup && !!process.env.SETUP_KEY;
     const svg = (d) => '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + d + '</svg>';
@@ -3669,6 +3675,8 @@ function createHttpPanel(config, stateManager, engineStatusGetter, resolvedHostG
         '<div class="hint">مقدار SETUP_KEY که در Secrets / متغیرها گذاشته‌اید.</div>' : '') +
       '<div class="f"><label for="bk-username">نام کاربری</label><div class="inp"><span class="ic">' + ico.key + '</span>' +
       '<input id="bk-username" name="username" type="text" autocomplete="username" dir="ltr" spellcheck="false" placeholder="admin" value="' + bkEsc(usernameVal || '') + '"></div></div>' +
+      (needTotp ? '<div class="f"><label for="bk-totp">کد تأیید دومرحله‌ای</label><div class="inp"><span class="ic">' + ico.shield + '</span>' +
+      '<input id="bk-totp" name="totp" type="text" inputmode="numeric" autocomplete="one-time-code" dir="ltr" maxlength="6" placeholder="123456" autofocus></div></div>' : '') +
       field('password', setup ? 'رمز جدید' : 'رمز عبور',
         'minlength="' + (setup ? 8 : 1) + '" autocomplete="' + (setup ? 'new-password' : 'current-password') + '" required autofocus placeholder="' + (setup ? 'حداقل ۸ کاراکتر' : 'رمز پنل') + '"', ico.lock, idx++) +
       (setup ? field('confirm', 'تکرار رمز', 'minlength="8" autocomplete="new-password" required placeholder="تکرار رمز"', ico.lock, idx++) : '') +
@@ -3678,11 +3686,11 @@ function createHttpPanel(config, stateManager, engineStatusGetter, resolvedHostG
       '<div class="foot">PLASMA</div>' +
       '</main><script>' + js + '</script></body></html>';
   };
-  const bkSendPage = (res, mode, msg, code, usernameVal) => {
+  const bkSendPage = (res, mode, msg, code, usernameVal, needTotp) => {
     res.status(code || 200);
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.setHeader('Cache-Control', 'no-store');
-    res.send(bkPage(mode, msg, usernameVal));
+    res.send(bkPage(mode, msg, usernameVal, needTotp));
   };
   app.get('/' + panelPath + '/login', (req, res) => {
     const o = BkPanel.owner();
@@ -3718,6 +3726,14 @@ function createHttpPanel(config, stateManager, engineStatusGetter, resolvedHostG
       bkFail(ip);
       BkPanel.audit(uname, 'ورود ناموفق', 'آی‌پی: ' + ip);
       return bkSendPage(res, 'login', 'نام کاربری یا رمز اشتباهه.', 401, b.username);
+    }
+    if (adm.totpEnabled) {
+      if (!b.totp) return bkSendPage(res, 'login', 'کد تأیید دومرحله‌ای را از برنامه احراز هویت وارد کنید.', 401, b.username, true);
+      if (!BkPanel.totpCheck(adm.totpSecret, String(b.totp).trim())) {
+        bkFail(ip);
+        BkPanel.audit(uname, 'ورود ناموفق دومرحله‌ای', 'آی‌پی: ' + ip);
+        return bkSendPage(res, 'login', 'کد دومرحله‌ای اشتباهه.', 401, b.username, true);
+      }
     }
     bkFails.delete(ip);
     BkPanel.touchLogin(adm);
@@ -4195,6 +4211,7 @@ function createHttpPanel(config, stateManager, engineStatusGetter, resolvedHostG
       res.send(bkSubPageHtml(BkUsers.publicView(user), nodes, subUrl));
       return;
     }
+    if (BkPanel.settings().maintenanceMode) { res.status(503).type('text/plain').send('Maintenance mode'); return; }
     if (!BkUsers.isAllowed(user)) { res.status(403).type('text/plain').send('Subscription is not active (expired, over quota or disabled).'); return; }
     const builder = bkGenFor(req, user, null);
     res.setHeader('Access-Control-Allow-Origin', '*');
@@ -4235,6 +4252,175 @@ function createHttpPanel(config, stateManager, engineStatusGetter, resolvedHostG
     v.online = !!(u.lastActiveAt && Date.now() - u.lastActiveAt < 180000);
     return v;
   };
+
+  // ===== Round 2: dashboard extras, CSV, TOTP, sessions, backups, webhook =====
+  app.get(`/${panelPath}/api/dashboard`, bkSessionOnly, (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const us = BkUsers.list(); const now = Date.now();
+    const createdByDay = {};
+    for (let i = 29; i >= 0; i--) {
+      const d = new Date(now - i * 86400000).toISOString().slice(0, 10);
+      createdByDay[d] = 0;
+    }
+    for (const u of us) {
+      const d = new Date(u.createdAt || 0).toISOString().slice(0, 10);
+      if (d in createdByDay) createdByDay[d]++;
+    }
+    const tags = {};
+    for (const u of us) for (const t of (u.tags || [])) tags[t] = (tags[t] || 0) + 1;
+    res.json({ ok: true,
+      topUsers: us.slice().sort((a, b) => (b.usedBytes || 0) - (a.usedBytes || 0)).slice(0, 8).map(u => bkUserView(u)),
+      expiringSoon: us.filter(u => u.enabled !== false && u.expiresAt && u.expiresAt > now && u.expiresAt - now < 7 * 86400000)
+        .sort((a, b) => a.expiresAt - b.expiresAt).slice(0, 10).map(u => bkUserView(u)),
+      onlineUsers: us.filter(u => u.lastActiveAt && now - u.lastActiveAt < 180000).map(u => bkUserView(u)),
+      createdByDay, tags,
+      counts: { total: us.length, active: us.filter(u => BkUsers.isAllowed(u)).length,
+        expired: us.filter(u => u.expiresAt && u.expiresAt <= now).length,
+        overQuota: us.filter(u => u.quotaBytes > 0 && (u.usedBytes || 0) >= u.quotaBytes).length,
+        disabled: us.filter(u => u.enabled === false).length,
+        neverUsed: us.filter(u => !u.lastActiveAt).length }
+    });
+  });
+  app.get(`/${panelPath}/api/users/export.csv`, bkSessionOnly, (req, res) => {
+    const esc = (v) => '"' + String(v === undefined || v === null ? '' : v).replace(/"/g, '""') + '"';
+    const rows = [['name', 'tags', 'alias', 'quotaGB', 'usedGB', 'daysLeft', 'expiresAt', 'enabled', 'resetStrategy', 'note', 'createdBy', 'lastActiveAt', 'subPath']];
+    for (const u of BkUsers.list()) rows.push([u.name, (u.tags || []).join('|'), u.alias || '',
+      u.quotaBytes > 0 ? (u.quotaBytes / 1073741824).toFixed(2) : 0,
+      ((u.usedBytes || 0) / 1073741824).toFixed(3),
+      u.expiresAt ? Math.max(0, Math.ceil((u.expiresAt - Date.now()) / 86400000)) : '',
+      u.expiresAt ? new Date(u.expiresAt).toISOString() : '',
+      u.enabled !== false ? 1 : 0, u.resetStrategy || 'none', u.note || '', u.createdBy || '',
+      u.lastActiveAt ? new Date(u.lastActiveAt).toISOString() : '', '/u/' + u.token]);
+    bkAudit(req, 'خروجی CSV اشتراک‌ها', (rows.length - 1) + ' اشتراک');
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="plasma-subscriptions.csv"');
+    res.send('\ufeff' + rows.map(r => r.map(esc).join(',')).join('\n'));
+  });
+  app.post(`/${panelPath}/api/me/totp/setup`, bkSessionOnly, bkSameOrigin, (req, res) => {
+    if (req.bkAdmin.totpEnabled) return res.status(400).json({ ok: false, error: 'تأیید دومرحله‌ای از قبل فعال است' });
+    const out = BkPanel.totpSetup(req.bkAdmin);
+    bkAudit(req, 'شروع فعال‌سازی تأیید دومرحله‌ای', '');
+    res.json({ ok: true, secret: out.secret, otpauth: out.otpauth });
+  });
+  app.post(`/${panelPath}/api/me/totp/enable`, bkSessionOnly, bkSameOrigin, express.json({ limit: '2kb' }), (req, res) => {
+    if (!BkPanel.totpEnable(req.bkAdmin, String((req.body || {}).code || '').trim()))
+      return res.status(400).json({ ok: false, error: 'کد اشتباه است؛ ساعت گوشی را بررسی کنید' });
+    bkAudit(req, 'فعال‌سازی تأیید دومرحله‌ای', '');
+    res.json({ ok: true });
+  });
+  app.post(`/${panelPath}/api/me/totp/disable`, bkSessionOnly, bkSameOrigin, express.json({ limit: '2kb' }), (req, res) => {
+    const b = req.body || {};
+    const okPw = b.password && BkPanel.verify(req.bkAdmin, String(b.password));
+    const okCode = b.code && BkPanel.totpCheck(req.bkAdmin.totpSecret, String(b.code).trim());
+    if (!okPw && !okCode) return res.status(400).json({ ok: false, error: 'رمز یا کد دومرحله‌ای لازم است' });
+    BkPanel.totpDisable(req.bkAdmin);
+    bkAudit(req, 'غیرفعال‌سازی تأیید دومرحله‌ای', '');
+    res.json({ ok: true });
+  });
+  app.post(`/${panelPath}/api/me/sessions/revoke-all`, bkSessionOnly, bkSameOrigin, (req, res) => {
+    BkPanel.bumpEpoch(req.bkAdmin);
+    bkAudit(req, 'خروج از همه دستگاه‌ها', '');
+    bkSetSession(req, res, bkLoadAuth(), req.bkAdmin.id);
+    res.json({ ok: true });
+  });
+  // --- Automatic + manual backups stored in bk-data/backups ---
+  const bkBackupDir = () => path.join(stateManager.paths.dataDir, 'backups');
+  const bkMakeBackup = (label) => {
+    const readJson = (name) => { try { return JSON.parse(fs.readFileSync(path.join(stateManager.paths.dataDir, name), 'utf8')); } catch (_) { return null; } };
+    const payload = { ok: true, app: 'plasma', version: 2, exportedAt: new Date().toISOString(),
+      panel: BkPanel.exportData(), users: readJson('users.json'), nodes: readJson('nodes.json'), traffic: readJson('traffic.json') };
+    fs.mkdirSync(bkBackupDir(), { recursive: true });
+    const name = 'backup-' + new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19) + (label ? '-' + label : '') + '.json';
+    fs.writeFileSync(path.join(bkBackupDir(), name), JSON.stringify(payload), { encoding: 'utf8', mode: 0o600 });
+    const keep = Math.max(1, BkPanel.settings().autoBackupKeep || 7);
+    const files = fs.readdirSync(bkBackupDir()).filter(f => f.startsWith('backup-') && f.endsWith('.json')).sort();
+    while (files.length > keep) { try { fs.unlinkSync(path.join(bkBackupDir(), files.shift())); } catch (_) {} }
+    return name;
+  };
+  app.get(`/${panelPath}/api/backups`, bkSessionOnly, bkOwnerOnly, (req, res) => {
+    let files = [];
+    try {
+      files = fs.readdirSync(bkBackupDir()).filter(f => f.endsWith('.json')).sort().reverse()
+        .map(f => { const st = fs.statSync(path.join(bkBackupDir(), f)); return { name: f, size: st.size, mtime: st.mtimeMs }; });
+    } catch (_) {}
+    res.json({ ok: true, backups: files });
+  });
+  app.post(`/${panelPath}/api/backups`, bkSessionOnly, bkOwnerOnly, bkSameOrigin, (req, res) => {
+    try { const name = bkMakeBackup('manual'); bkAudit(req, 'ساخت پشتیبان دستی', name); res.json({ ok: true, name }); }
+    catch (e) { res.status(500).json({ ok: false, error: e.message }); }
+  });
+  app.get(`/${panelPath}/api/backups/:name`, bkSessionOnly, bkOwnerOnly, (req, res) => {
+    const name = path.basename(String(req.params.name || ''));
+    if (!/^backup-[\w-]+\.json$/.test(name)) return res.status(400).json({ ok: false, error: 'نام فایل نامعتبر است' });
+    const f = path.join(bkBackupDir(), name);
+    if (!fs.existsSync(f)) return res.status(404).json({ ok: false, error: 'پیدا نشد' });
+    res.setHeader('Content-Disposition', 'attachment; filename="' + name + '"');
+    res.setHeader('Content-Type', 'application/json');
+    res.send(fs.readFileSync(f));
+  });
+  app.post(`/${panelPath}/api/backups/:name/delete`, bkSessionOnly, bkOwnerOnly, bkSameOrigin, (req, res) => {
+    const name = path.basename(String(req.params.name || ''));
+    if (!/^backup-[\w-]+\.json$/.test(name)) return res.status(400).json({ ok: false, error: 'نام فایل نامعتبر است' });
+    try { fs.unlinkSync(path.join(bkBackupDir(), name)); } catch (_) {}
+    bkAudit(req, 'حذف پشتیبان', name);
+    res.json({ ok: true });
+  });
+  let bkLastAutoBackup = 0;
+  const bkAutoBackupTimer = setInterval(() => {
+    try {
+      const hours = BkPanel.settings().autoBackupHours || 0;
+      if (!hours) return;
+      let newest = 0;
+      try { for (const f of fs.readdirSync(bkBackupDir())) newest = Math.max(newest, fs.statSync(path.join(bkBackupDir(), f)).mtimeMs); } catch (_) {}
+      if (Date.now() - Math.max(newest, bkLastAutoBackup) >= hours * 3600000) {
+        bkLastAutoBackup = Date.now();
+        const name = bkMakeBackup('auto');
+        Logger.info('BkPanel: automatic backup saved: ' + name);
+      }
+    } catch (e) { Logger.warn('BkPanel: auto backup failed: ' + e.message); }
+  }, 5 * 60000);
+  if (bkAutoBackupTimer.unref) bkAutoBackupTimer.unref();
+  // --- Webhook notifications (expiry / quota / warnings), independent of Telegram ---
+  const bkWebhookSent = new Map();
+  const bkFireWebhook = (event, user, text) => {
+    const url = BkPanel.settings().webhookUrl;
+    if (!url) return;
+    fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ app: 'plasma', event, text, at: new Date().toISOString(),
+        user: user ? { id: user.id, name: user.name, usedBytes: user.usedBytes || 0,
+          quotaBytes: user.quotaBytes || 0, expiresAt: user.expiresAt || 0 } : null }) })
+      .catch(e => Logger.warn('Webhook failed: ' + e.message));
+  };
+  app.post(`/${panelPath}/api/webhook/test`, bkSessionOnly, bkOwnerOnly, bkSameOrigin, (req, res) => {
+    if (!BkPanel.settings().webhookUrl) return res.status(400).json({ ok: false, error: 'اول آدرس وب‌هوک را در تنظیمات ذخیره کنید' });
+    bkFireWebhook('test', null, 'پیام آزمایشی از پنل Plasma');
+    bkAudit(req, 'تست وب‌هوک', '');
+    res.json({ ok: true });
+  });
+  const bkWebhookTimer = setInterval(() => {
+    try {
+      if (!BkPanel.settings().webhookUrl) return;
+      const today = new Date().toISOString().slice(0, 10);
+      for (const u of BkUsers.list()) {
+        const kinds = [];
+        if (u.enabled && u.expiresAt && Date.now() >= u.expiresAt) kinds.push(['expired', 'اشتراک «' + u.name + '» منقضی شد.']);
+        else if (u.enabled && u.quotaBytes > 0 && (u.usedBytes || 0) >= u.quotaBytes) kinds.push(['quota', 'حجم اشتراک «' + u.name + '» تمام شد.']);
+        else if (u.enabled && BkUsers.isAllowed(u)) {
+          if (u.expiresAt && u.expiresAt - Date.now() < 3 * 86400000) kinds.push(['warn-expire', 'اشتراک «' + u.name + '» کمتر از ۳ روز دیگر منقضی می‌شود.']);
+          if (u.quotaBytes > 0 && (u.usedBytes || 0) / u.quotaBytes >= 0.8) kinds.push(['warn-quota', 'مصرف اشتراک «' + u.name + '» به ' + Math.round((u.usedBytes || 0) / u.quotaBytes * 100) + '٪ حجم رسیده.']);
+        }
+        for (const [kind, text] of kinds) {
+          const key = u.id + ':' + kind + ':' + today;
+          if (bkWebhookSent.has(key)) continue;
+          bkWebhookSent.set(key, 1);
+          bkFireWebhook(kind, u, text);
+        }
+      }
+      if (bkWebhookSent.size > 2000) bkWebhookSent.clear();
+    } catch (_) {}
+  }, 60000);
+  if (bkWebhookTimer.unref) bkWebhookTimer.unref();
+
   app.get(`/${panelPath}/api/templates`, bkSessionOnly, (req, res) => {
     res.json({ ok: true, templates: BkPanel.templates() });
   });
@@ -4245,7 +4431,10 @@ function createHttpPanel(config, stateManager, engineStatusGetter, resolvedHostG
       id: String(t.id || ('t' + crypto.randomBytes(3).toString('hex'))).slice(0, 24),
       name: String(t.name || 'قالب').slice(0, 60),
       quotaGB: Math.max(0, parseFloat(t.quotaGB) || 0),
-      days: Math.max(0, parseFloat(t.days) || 0)
+      days: Math.max(0, parseFloat(t.days) || 0),
+      tags: BkUsers.cleanTags(t.tags),
+      resetStrategy: ['daily', 'weekly', 'monthly'].includes(t.resetStrategy) ? t.resetStrategy : 'none',
+      startOnFirstUse: !!t.startOnFirstUse
     }));
     BkPanel.saveTemplates(clean);
     bkAudit(req, 'ویرایش قالب‌ها', clean.length + ' قالب');
@@ -4268,6 +4457,8 @@ function createHttpPanel(config, stateManager, engineStatusGetter, resolvedHostG
       else if (action === 'reset') { BkUsers.update(id, { resetUsage: true }); done++; }
       else if (action === 'extend') { BkUsers.update(id, { addDays: parseFloat(b.days) || 0 }); done++; }
       else if (action === 'add-volume') { BkUsers.update(id, { addGB: parseFloat(b.gb) || 0 }); done++; }
+      else if (action === 'set-tags') { BkUsers.update(id, { tags: b.tags }); done++; }
+      else if (action === 'add-tag') { const t = BkUsers.cleanTags(b.tag)[0]; if (t) { BkUsers.update(id, { tags: [...new Set([...(u.tags || []), t])] }); done++; } }
     }
     bkAudit(req, 'عملیات گروهی اشتراک', action + ' × ' + done);
     if (bkHooks.reloadEngines) bkHooks.reloadEngines();
@@ -4293,21 +4484,35 @@ function createHttpPanel(config, stateManager, engineStatusGetter, resolvedHostG
       name: u.name, quotaGB: u.quotaBytes > 0 ? +(u.quotaBytes / 1073741824).toFixed(3) : 0,
       daysLeft: u.expiresAt ? Math.max(0, Math.ceil((u.expiresAt - Date.now()) / 86400000)) : 0,
       usedBytes: u.usedBytes || 0, enabled: u.enabled !== false, note: u.note || '',
-      resetStrategy: u.resetStrategy || 'none', token: u.token, uuid: u.uuid
+      resetStrategy: u.resetStrategy || 'none', token: u.token, uuid: u.uuid, tags: u.tags || [], alias: u.alias || '', note2: undefined
     }));
     bkAudit(req, 'خروجی اشتراک‌ها', rows.length + ' اشتراک');
     res.setHeader('Content-Disposition', 'attachment; filename="plasma-subscriptions.json"');
     res.json({ ok: true, exportedAt: new Date().toISOString(), users: rows });
   });
   app.post(`/${panelPath}/api/users/import`, bkSessionOnly, bkSameOrigin, express.json({ limit: '512kb' }), (req, res) => {
-    const list = Array.isArray((req.body || {}).users) ? req.body.users.slice(0, 500) : null;
+    const rawList = Array.isArray(req.body) ? req.body : (req.body || {}).users;
+    const list = Array.isArray(rawList) ? rawList.slice(0, 500) : null;
     if (!list) return res.status(400).json({ ok: false, error: 'فایل نامعتبر است' });
     let made = 0;
     for (const r of list) {
-      if (!r || !r.name) continue;
-      BkUsers.create({ name: String(r.name).slice(0, 60), quotaGB: parseFloat(r.quotaGB) || 0,
-        days: parseFloat(r.daysLeft !== undefined ? r.daysLeft : r.days) || 0,
-        createdBy: req.bkAdmin.id, note: r.note, resetStrategy: r.resetStrategy });
+      if (!r || !(r.name || r.username)) continue;
+      // Marzban/PasarGuard export shape: username, data_limit (bytes), expire (unix sec),
+      // used_traffic (bytes), status, data_limit_reset_strategy.
+      const isMz = r.username !== undefined && (r.data_limit !== undefined || r.expire !== undefined);
+      const stratMap = { day: 'daily', week: 'weekly', month: 'monthly', no_reset: 'none' };
+      BkUsers.create({
+        name: String(r.name || r.username).slice(0, 60),
+        quotaGB: isMz ? 0 : (parseFloat(r.quotaGB) || 0),
+        quotaBytes: isMz ? (parseFloat(r.data_limit) || 0) : 0,
+        days: isMz ? 0 : (parseFloat(r.daysLeft !== undefined ? r.daysLeft : r.days) || 0),
+        expiresAt: isMz && r.expire ? Number(r.expire) * 1000 : 0,
+        usedBytes: isMz ? (parseFloat(r.used_traffic) || 0) : 0,
+        enabled: isMz ? (r.status === undefined || r.status === 'active') : undefined,
+        createdBy: req.bkAdmin.id, note: r.note,
+        resetStrategy: isMz ? (stratMap[r.data_limit_reset_strategy] || 'none') : r.resetStrategy,
+        tags: r.tags, alias: r.alias
+      });
       made++;
     }
     bkAudit(req, 'ورود اشتراک‌ها', made + ' اشتراک');
@@ -4356,6 +4561,12 @@ function createHttpPanel(config, stateManager, engineStatusGetter, resolvedHostG
     if (b.remarkTemplate !== undefined) patch.remarkTemplate = String(b.remarkTemplate).slice(0, 200);
     if (b.accent !== undefined) patch.accent = ['violet', 'blue', 'teal', 'rose', 'amber'].includes(b.accent) ? b.accent : 'violet';
     if (b.usageInfoFirst !== undefined) patch.usageInfoFirst = !!b.usageInfoFirst;
+    if (b.webhookUrl !== undefined) patch.webhookUrl = /^https?:\/\//.test(String(b.webhookUrl)) ? String(b.webhookUrl).slice(0, 400) : '';
+    if (b.maintenanceMode !== undefined) patch.maintenanceMode = !!b.maintenanceMode;
+    if (b.announcement !== undefined) patch.announcement = String(b.announcement).slice(0, 300);
+    if (b.subBaseUrl !== undefined) patch.subBaseUrl = /^https?:\/\//.test(String(b.subBaseUrl)) ? String(b.subBaseUrl).replace(/\/+$/, '').slice(0, 300) : '';
+    if (b.autoBackupHours !== undefined) patch.autoBackupHours = Math.min(720, Math.max(0, parseInt(b.autoBackupHours, 10) || 0));
+    if (b.autoBackupKeep !== undefined) patch.autoBackupKeep = Math.min(60, Math.max(1, parseInt(b.autoBackupKeep, 10) || 7));
     if (b.protocols && typeof b.protocols === 'object') {
       patch.protocols = {};
       for (const t of BK_PROTOCOL_TYPES) if (b.protocols[t] === false) patch.protocols[t] = false;
@@ -4397,7 +4608,10 @@ function createHttpPanel(config, stateManager, engineStatusGetter, resolvedHostG
   });
   app.get(`/${panelPath}/api/logs`, bkSessionOnly, bkOwnerOnly, (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    res.json({ ok: true, rows: Logger.ring.slice(-300) });
+    let rows = Logger.ring.slice(-1000);
+    const q = String(req.query.q || '').toLowerCase();
+    if (q) rows = rows.filter(r => JSON.stringify(r).toLowerCase().includes(q));
+    res.json({ ok: true, rows: rows.slice(-300) });
   });
   app.get(`/${panelPath}/api/backup`, bkSessionOnly, bkOwnerOnly, (req, res) => {
     const readJson = (name) => { try { return JSON.parse(fs.readFileSync(path.join(stateManager.paths.dataDir, name), 'utf8')); } catch (_) { return null; } };
@@ -4458,7 +4672,9 @@ function createHttpPanel(config, stateManager, engineStatusGetter, resolvedHostG
   });
   app.post(`/${panelPath}/api/users`, bkSessionOnly, bkSameOrigin, express.json({ limit: '4kb' }), (req, res) => {
     const b = req.body || {};
-    const u = BkUsers.create({ name: b.name, quotaGB: parseFloat(b.quotaGB) || 0, days: parseFloat(b.days) || 0, createdBy: req.bkAdmin ? req.bkAdmin.id : 'owner', note: b.note, resetStrategy: b.resetStrategy });
+    const alias = BkUsers.cleanAlias(b.alias);
+    if (alias && BkUsers.list().some(x => x.alias === alias)) return res.status(400).json({ ok: false, error: 'این نامک قبلاً استفاده شده' });
+    const u = BkUsers.create({ name: b.name, quotaGB: parseFloat(b.quotaGB) || 0, days: parseFloat(b.days) || 0, createdBy: req.bkAdmin ? req.bkAdmin.id : 'owner', note: b.note, resetStrategy: b.resetStrategy, tags: b.tags, alias, startOnFirstUse: !!b.startOnFirstUse, durationDays: parseFloat(b.durationDays) || parseFloat(b.days) || 0, expiresAt: parseFloat(b.expiresAt) || 0 });
     bkAudit(req, 'ساخت اشتراک', u.name);
     if (bkHooks.reloadEngines) bkHooks.reloadEngines();
     res.json({ ok: true, user: bkUserView(u) });
@@ -4473,6 +4689,15 @@ function createHttpPanel(config, stateManager, engineStatusGetter, resolvedHostG
     if (b.enabled !== undefined) patch.enabled = !!b.enabled;
     if (b.note !== undefined) patch.note = b.note;
     if (b.resetStrategy !== undefined) patch.resetStrategy = b.resetStrategy;
+    if (b.tags !== undefined) patch.tags = b.tags;
+    if (b.alias !== undefined) {
+      const alias = BkUsers.cleanAlias(b.alias);
+      if (alias && BkUsers.list().some(x => x.alias === alias && x.id !== req.params.id)) return res.status(400).json({ ok: false, error: 'این نامک قبلاً استفاده شده' });
+      patch.alias = alias;
+    }
+    if (b.expiresAt !== undefined) patch.expiresAt = parseFloat(b.expiresAt) || 0;
+    if (b.startOnFirstUse !== undefined) patch.startOnFirstUse = !!b.startOnFirstUse;
+    if (b.durationDays !== undefined) patch.durationDays = parseFloat(b.durationDays) || 0;
     if (b.resetUsage) patch.resetUsage = true;
     const u = BkUsers.update(req.params.id, patch);
     if (!u) { res.status(404).json({ ok: false, error: 'user not found' }); return; }
@@ -4801,7 +5026,10 @@ const BkUsers = (() => {
 
   const find = (id) => data.users.find(u => u.id === id) || null;
   const findByTag = (tag) => data.users.find(u => u.tag === tag) || null;
-  const findByToken = (token) => data.users.find(u => u.token === token) || null;
+  const findByToken = (token) => data.users.find(u => u.token === token) || data.users.find(u => u.alias && u.alias === token) || null;
+  const cleanTags = (t) => [...new Set((Array.isArray(t) ? t : String(t || '').split(/[,,\u060c]/)).map(x => String(x).trim().slice(0, 30)).filter(Boolean))].slice(0, 10);
+  const cleanAlias = (a) => String(a || '').trim().toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 40);
+  const cleanReset = (r) => ['daily', 'weekly', 'monthly'].includes(r) ? r : 'none';
 
   function save() {
     if (!file) return;
@@ -4855,6 +5083,11 @@ const BkUsers = (() => {
     if (now > (p[kind] || 0)) p[kind] = now;
     const u = find(id);
     if (!u) return;
+    if (u.startOnFirstUse && !u.firstUsedAt && u.durationDays > 0) {
+      u.firstUsedAt = now; u.expiresAt = now + Math.round(u.durationDays * DAY);
+      Logger.info(`BkUsers: subscription "${u.name}" activated on first use (${u.durationDays} days).`);
+      saveSoon();
+    }
     const key = kind === 's' ? 'lastSeenAt' : 'lastActiveAt';
     if (now - (u[key] || 0) > 30000) { u[key] = now; saveSoon(); }
   }
@@ -4925,6 +5158,9 @@ const BkUsers = (() => {
       lastSeenAt: u.lastSeenAt || 0, lastActiveAt: u.lastActiveAt || 0,
       createdBy: u.createdBy || 'owner', note: u.note || '',
       resetStrategy: u.resetStrategy || 'none',
+      tags: Array.isArray(u.tags) ? u.tags : [], alias: u.alias || '',
+      startOnFirstUse: !!u.startOnFirstUse, durationDays: u.durationDays || 0,
+      firstUsedAt: u.firstUsedAt || 0,
       sub: '/u/' + u.token
     };
   }
@@ -4939,11 +5175,16 @@ const BkUsers = (() => {
       for (const u of data.users) u._wasAllowed = isAllowed(u);
       const t = setInterval(() => {
         for (const u of data.users) {
-          if (u.resetStrategy === 'monthly' && u.lastResetAt) {
+          if (u.resetStrategy && u.resetStrategy !== 'none' && u.lastResetAt) {
             const d = new Date(u.lastResetAt); const n = new Date();
-            if (d.getUTCFullYear() !== n.getUTCFullYear() || d.getUTCMonth() !== n.getUTCMonth()) {
+            const due = u.resetStrategy === 'daily'
+              ? (d.getUTCFullYear() !== n.getUTCFullYear() || d.getUTCMonth() !== n.getUTCMonth() || d.getUTCDate() !== n.getUTCDate())
+              : u.resetStrategy === 'weekly'
+                ? (Date.now() - u.lastResetAt >= 7 * DAY)
+                : (d.getUTCFullYear() !== n.getUTCFullYear() || d.getUTCMonth() !== n.getUTCMonth());
+            if (due) {
               u.usedBytes = 0; u.lastResetAt = Date.now(); saveSoon();
-              Logger.info(`BkUsers: monthly usage reset for "${u.name}".`);
+              Logger.info(`BkUsers: ${u.resetStrategy} usage reset for "${u.name}".`);
             }
           }
           const nowA = isAllowed(u);
@@ -4958,7 +5199,7 @@ const BkUsers = (() => {
     setOnBlock(fn) { onBlock = fn; },
     setOnUsage(fn) { onUsage = fn; },
     setDefaultUuid(uuid) { if (uuid) defaultUuid = uuid; },
-    isAllowed, addUsage, meter, parseUserPath, pathsFor, publicView, find, findByTag, findByToken,
+    isAllowed, addUsage, meter, parseUserPath, pathsFor, publicView, find, findByTag, findByToken, cleanTags, cleanAlias,
     list: () => data.users.slice(),
     syncFrom(remoteUsers, mainUuid, pending) {
       const pend = pending || {};
@@ -4975,6 +5216,9 @@ const BkUsers = (() => {
           createdAt: u.createdAt || 0, _wasAllowed: true,
           createdBy: u.createdBy || 'owner', note: u.note || '',
           resetStrategy: u.resetStrategy || 'none', lastResetAt: u.lastResetAt || 0,
+          tags: Array.isArray(u.tags) ? u.tags : [], alias: u.alias || '',
+          startOnFirstUse: !!u.startOnFirstUse, durationDays: u.durationDays || 0,
+          firstUsedAt: u.firstUsedAt || 0,
           lastSeenAt: Math.max(u.lastSeenAt || 0, prev ? (prev.lastSeenAt || 0) : 0),
           lastActiveAt: Math.max(u.lastActiveAt || 0, prev ? (prev.lastActiveAt || 0) : 0)
         };
@@ -5048,11 +5292,14 @@ const BkUsers = (() => {
         name: String(o.name || 'user').slice(0, 60) || 'user',
         uuid: crypto.randomUUID(),
         token: crypto.randomBytes(18).toString('base64url'),
-        quotaBytes: o.quotaGB > 0 ? Math.round(o.quotaGB * GIB) : 0,
-        expiresAt: o.days > 0 ? Date.now() + Math.round(o.days * DAY) : 0,
-        usedBytes: 0, enabled: true, createdAt: Date.now(), _wasAllowed: true,
+        quotaBytes: o.quotaGB > 0 ? Math.round(o.quotaGB * GIB) : (o.quotaBytes > 0 ? Math.round(o.quotaBytes) : 0),
+        expiresAt: o.startOnFirstUse ? 0 : (o.expiresAt > 0 ? Math.round(o.expiresAt) : (o.days > 0 ? Date.now() + Math.round(o.days * DAY) : 0)),
+        usedBytes: Math.max(0, Math.round(o.usedBytes || 0)), enabled: o.enabled !== false, createdAt: Date.now(), _wasAllowed: true,
         createdBy: o.createdBy || 'owner', note: String(o.note || '').slice(0, 500),
-        resetStrategy: o.resetStrategy === 'monthly' ? 'monthly' : 'none', lastResetAt: Date.now(),
+        resetStrategy: cleanReset(o.resetStrategy), lastResetAt: Date.now(),
+        tags: cleanTags(o.tags), alias: cleanAlias(o.alias),
+        startOnFirstUse: !!o.startOnFirstUse, durationDays: Math.max(0, parseFloat(o.durationDays) || parseFloat(o.days) || 0),
+        firstUsedAt: 0,
         lastSeenAt: 0, lastActiveAt: 0
       };
       data.users.push(u);
@@ -5070,7 +5317,12 @@ const BkUsers = (() => {
       if (patch.days !== undefined) u.expiresAt = patch.days > 0 ? Date.now() + Math.round(patch.days * DAY) : 0;
       if (patch.enabled !== undefined) u.enabled = !!patch.enabled;
       if (patch.note !== undefined) u.note = String(patch.note || '').slice(0, 500);
-      if (patch.resetStrategy !== undefined) { u.resetStrategy = patch.resetStrategy === 'monthly' ? 'monthly' : 'none'; u.lastResetAt = Date.now(); }
+      if (patch.tags !== undefined) u.tags = cleanTags(patch.tags);
+      if (patch.alias !== undefined) u.alias = cleanAlias(patch.alias);
+      if (patch.expiresAt !== undefined) u.expiresAt = patch.expiresAt > 0 ? Math.round(patch.expiresAt) : 0;
+      if (patch.startOnFirstUse !== undefined) u.startOnFirstUse = !!patch.startOnFirstUse;
+      if (patch.durationDays !== undefined) u.durationDays = Math.max(0, parseFloat(patch.durationDays) || 0);
+      if (patch.resetStrategy !== undefined) { u.resetStrategy = cleanReset(patch.resetStrategy); u.lastResetAt = Date.now(); }
       if (patch.resetUsage) { u.usedBytes = 0; u.lastResetAt = Date.now(); }
       u._wasAllowed = isAllowed(u);
       save();
@@ -5331,7 +5583,9 @@ const BkPanel = (() => {
   const DEFAULT_SETTINGS = {
     panelTitle: 'Plasma', profileTitle: '', updateIntervalHours: 24,
     supportUrl: '', remarkTemplate: '', accent: 'violet',
-    protocols: {}, usageInfoFirst: true
+    protocols: {}, usageInfoFirst: true,
+    webhookUrl: '', maintenanceMode: false, announcement: '',
+    subBaseUrl: '', autoBackupHours: 24, autoBackupKeep: 7
   };
   function save() {
     if (!file) return;
@@ -5348,7 +5602,7 @@ const BkPanel = (() => {
     if (!a) return null;
     return { id: a.id, username: a.username, role: a.role, telegramId: a.telegramId || '',
       enabled: a.enabled !== false, createdAt: a.createdAt || 0, lastLoginAt: a.lastLoginAt || 0,
-      hasApiToken: !!a.apiTokenHash, permissions: a.permissions || {} };
+      hasApiToken: !!a.apiTokenHash, permissions: a.permissions || {}, totpEnabled: !!a.totpEnabled };
   }
   const byId = (id) => data.admins.find(a => a.id === id) || null;
   const byUsername = (u) => data.admins.find(a => a.username === cleanUsername(u)) || null;
@@ -5381,6 +5635,42 @@ const BkPanel = (() => {
       save();
     },
     save, pub, byId, byUsername, owner, cleanUsername,
+    bumpEpoch(a) { if (a) { a.sessionEpoch = (a.sessionEpoch || 0) + 1; save(); } },
+    // --- TOTP two-factor (RFC 6238, SHA-1, 30s, 6 digits) ---
+    totpSetup(a) {
+      const B32 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+      const raw = crypto.randomBytes(20);
+      let bits = 0, val = 0, secret = '';
+      for (const b of raw) { val = (val << 8) | b; bits += 8; while (bits >= 5) { secret += B32[(val >>> (bits - 5)) & 31]; bits -= 5; } }
+      if (bits > 0) secret += B32[(val << (5 - bits)) & 31];
+      a.totpPending = secret; save();
+      return { secret, otpauth: 'otpauth://totp/Plasma:' + encodeURIComponent(a.username) + '?secret=' + secret + '&issuer=Plasma&digits=6&period=30' };
+    },
+    totpCheck(secret, code) {
+      if (!secret || !/^\d{6}$/.test(String(code || ''))) return false;
+      const B32 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+      let bits = 0, val = 0; const bytes = [];
+      for (const ch of String(secret).toUpperCase().replace(/=+$/, '')) {
+        const i = B32.indexOf(ch); if (i < 0) return false;
+        val = (val << 5) | i; bits += 5;
+        if (bits >= 8) { bytes.push((val >>> (bits - 8)) & 255); bits -= 8; }
+      }
+      const key = Buffer.from(bytes);
+      const counter = Math.floor(Date.now() / 30000);
+      for (const off of [-1, 0, 1]) {
+        const msg = Buffer.alloc(8); msg.writeBigUInt64BE(BigInt(counter + off));
+        const h = crypto.createHmac('sha1', key).update(msg).digest();
+        const o = h[h.length - 1] & 15;
+        const otp = String(((h.readUInt32BE(o) & 0x7fffffff) % 1000000)).padStart(6, '0');
+        if (otp === String(code)) return true;
+      }
+      return false;
+    },
+    totpEnable(a, code) {
+      if (!a.totpPending || !this.totpCheck(a.totpPending, code)) return false;
+      a.totpSecret = a.totpPending; a.totpPending = ''; a.totpEnabled = true; save(); return true;
+    },
+    totpDisable(a) { a.totpSecret = ''; a.totpPending = ''; a.totpEnabled = false; save(); },
     admins: () => data.admins.slice(),
     settings: () => data.settings,
     templates: () => data.templates.slice(),
